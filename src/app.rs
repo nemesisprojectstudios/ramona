@@ -153,7 +153,7 @@ impl App {
         let path = self.load_path.trim().to_string();
         let result = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {path}: {e}"))
-            .and_then(|text| OffsetMap::from_offsets_json(&text));
+            .and_then(|text| OffsetMap::detect_and_parse(&text));
         match result {
             Ok(mut map) => {
                 if map.name.is_empty() {

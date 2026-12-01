@@ -1,6 +1,7 @@
-//! Offsetmaps: named memory offsets loaded from offsets.json-style files
-//! (https://offsets.imtheo.lol/offsets.json schema: metadata pairs plus an
-//! "Offsets" object of Group -> Field -> integer offset).
+//! Offsetmaps: named memory offsets loaded from the offsets.imtheo.lol
+//! endpoint family (offsets.json / offsetshex.json / offsets.txt /
+//! offsets.hpp / offsets.cs, the matching fflags* files, plus types.json
+//! type annotations). See docs/offset-formats.md for the exact schemas.
 //!
 //! ramona stores every offsetmap the user loads in its config directory so
 //! the list is available between sessions. The store format is ramona's own
@@ -43,10 +44,82 @@ fn json_to_string(v: &Json) -> String {
     }
 }
 
+fn finish_entries(mut map: OffsetMap) -> Result<OffsetMap, String> {
+    if map.entries.is_empty() {
+        return Err("offsetmap: no offsets found".to_string());
+    }
+    map.entries.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then(a.offset.cmp(&b.offset).then(a.field.cmp(&b.field)))
+    });
+    Ok(map)
+}
+
+fn strip_block_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("*/") {
+            Some(end) => rest = &rest[start + end + 2..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Innermost namespace/class name on a declaration line, if any.
+fn context_name(line: &str) -> Option<String> {
+    for kw in ["namespace ", "class "] {
+        if let Some(i) = line.find(kw) {
+            let name: String = line[i + kw.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Maps a types.json type name to a scalar ramona type; composite or unknown
+/// names yield None and keep the raw u64 default.
+fn source_type(name: &str) -> Option<ValType> {
+    match name.trim() {
+        "float" => Some(ValType::F32),
+        "double" => Some(ValType::F64),
+        "bool" | "BOOL" => Some(ValType::Bool),
+        "int" => Some(ValType::I32),
+        "unsigned int" => Some(ValType::U32),
+        "short" => Some(ValType::I16),
+        "unsigned short" => Some(ValType::U16),
+        "char" | "unsigned char" | "BYTE" => Some(ValType::U8),
+        "__int64" | "long" | "long long" => Some(ValType::I64),
+        _ => None,
+    }
+}
+
+/// Offset value in a source file: a JSON number or a "0x.." hex string
+/// (offsetshex.json / fflagshex.json use strings).
+fn json_offset(v: &Json) -> Option<u64> {
+    match v {
+        Json::Num(_) => v.as_u64(),
+        Json::Str(s) => crate::value::parse_addr(s).ok(),
+        _ => None,
+    }
+}
+
+const OFFSETS_KEYS: [&str; 2] = ["Offsets", "FFlagOffsets"];
+
 impl OffsetMap {
     /// Parses offsets.json-style content. Metadata pairs (any top-level key
-    /// other than "Offsets") are kept for display; non-numeric fields under
-    /// "Offsets" are skipped.
+    /// other than the offsets table) are kept for display; values that are
+    /// neither numbers nor "0x.." strings are skipped. Accepts both the
+    /// "Offsets" and the "FFlagOffsets" root table.
     pub fn from_offsets_json(text: &str) -> Result<OffsetMap, String> {
         let root = json::parse(text)?;
         let obj = root
@@ -54,14 +127,14 @@ impl OffsetMap {
             .ok_or_else(|| "offsetmap: top level is not a JSON object".to_string())?;
         let mut map = OffsetMap::default();
         for (key, value) in obj {
-            if key == "Offsets" {
+            if OFFSETS_KEYS.contains(&key.as_str()) {
                 let groups = value
                     .as_obj()
-                    .ok_or_else(|| "offsetmap: \"Offsets\" is not an object".to_string())?;
+                    .ok_or_else(|| format!("offsetmap: \"{key}\" is not an object"))?;
                 for (group, fields) in groups {
                     if let Some(fields) = fields.as_obj() {
                         for (field, offset) in fields {
-                            if let Some(offset) = offset.as_u64() {
+                            if let Some(offset) = json_offset(offset) {
                                 map.entries.push(OffsetEntry {
                                     group: group.clone(),
                                     field: field.clone(),
@@ -76,15 +149,134 @@ impl OffsetMap {
                 map.meta.push((key.clone(), s));
             }
         }
-        if map.entries.is_empty() {
-            return Err("offsetmap: no numeric offsets under \"Offsets\"".to_string());
+        finish_entries(map)
+    }
+
+    /// Parses offsets.txt-style content: `Group::Field = 0x<hex>` lines.
+    pub fn from_offsets_txt(text: &str) -> Result<OffsetMap, String> {
+        let mut map = OffsetMap::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                continue;
+            };
+            let Some((group, field)) = lhs.trim().split_once("::") else {
+                continue;
+            };
+            let rhs = rhs.trim().trim_end_matches(';').trim();
+            let Ok(offset) = crate::value::parse_addr(rhs) else {
+                continue;
+            };
+            map.entries.push(OffsetEntry {
+                group: group.trim().to_string(),
+                field: field.trim().to_string(),
+                offset,
+                vtype: ValType::U64,
+            });
         }
-        map.entries.sort_by(|a, b| {
-            a.group
-                .cmp(&b.group)
-                .then(a.offset.cmp(&b.offset).then(a.field.cmp(&b.field)))
-        });
-        Ok(map)
+        finish_entries(map)
+    }
+
+    /// Parses offsets.hpp / offsets.cs / fflags.hpp / fflags.cs style
+    /// sources: nested `namespace X {` / `class X {` declarations containing
+    /// `Field = 0x<hex>;` assignments. Fields declared without a hex value
+    /// (e.g. `inline std::string ClientVersion = ".."`) are skipped.
+    pub fn from_source_hpc(text: &str) -> Result<OffsetMap, String> {
+        let mut map = OffsetMap::default();
+        let mut group = String::new();
+        for line in strip_block_comments(text).lines() {
+            let line = line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(name) = context_name(line) {
+                group = name;
+                continue;
+            }
+            let Some((lhs, rhs)) = line.split_once('=') else {
+                continue;
+            };
+            let field = lhs
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_matches('*')
+                .to_string();
+            if field.is_empty()
+                || !field
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                continue;
+            }
+            let rhs = rhs.trim().trim_end_matches(';').trim();
+            if !rhs.starts_with("0x") && !rhs.starts_with("0X") {
+                continue;
+            }
+            let Ok(offset) = crate::value::parse_addr(rhs) else {
+                continue;
+            };
+            map.entries.push(OffsetEntry {
+                group: group.clone(),
+                field,
+                offset,
+                vtype: ValType::U64,
+            });
+        }
+        finish_entries(map)
+    }
+
+    /// Detects the source format and parses accordingly.
+    pub fn detect_and_parse(text: &str) -> Result<OffsetMap, String> {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') {
+            Self::from_offsets_json(text)
+        } else if trimmed.contains("::") {
+            Self::from_offsets_txt(text)
+        } else if trimmed.contains("namespace") || trimmed.contains("class ") {
+            Self::from_source_hpc(text)
+        } else {
+            Err("offsetmap: unrecognized format".to_string())
+        }
+    }
+
+    /// Merges a types.json style file (`{"Types": {Group: {Field: "type"}}}`)
+    /// into this map, assigning known scalar types to matching entries.
+    /// Composite/unknown type names are left as-is. Returns the number of
+    /// entries updated.
+    pub fn apply_types_json(&mut self, text: &str) -> Result<usize, String> {
+        let root = json::parse(text)?;
+        let types = root
+            .get("Types")
+            .and_then(Json::as_obj)
+            .ok_or_else(|| "types.json: missing \"Types\" object".to_string())?;
+        let mut n = 0;
+        for (group, fields) in types {
+            let Some(fields) = fields.as_obj() else {
+                continue;
+            };
+            for (field, ty) in fields {
+                let Some(name) = ty.as_str() else {
+                    continue;
+                };
+                let Some(vt) = source_type(name) else {
+                    continue;
+                };
+                if let Some(e) = self
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.group == *group && e.field == *field)
+                {
+                    e.vtype = vt;
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
     }
 
     pub fn to_store_json(&self) -> String {
@@ -275,6 +467,84 @@ mod tests {
     fn rejects_offsetless_files() {
         assert!(OffsetMap::from_offsets_json("{\"a\":1}").is_err());
         assert!(OffsetMap::from_offsets_json("not json").is_err());
+    }
+
+    const HEX_JSON: &str = r#"{
+        "Source": "https://offsets.imtheo.lol",
+        "Offsets": {"TaskScheduler": {"Pointer": "0x8f17a58", "JobName": "0x18"}}
+    }"#;
+
+    const FFFLAGS_JSON: &str = r#"{
+        "FFlagOffsets": {
+            "FFlagList": {"Pointer": 141000936},
+            "FFlags": {"FFlagDebugSimDefaultPrinciples": "0x86780e8", "ToFlag": 48}
+        }
+    }"#;
+
+    #[test]
+    fn parse_hex_string_json() {
+        let map = OffsetMap::from_offsets_json(HEX_JSON).unwrap();
+        assert_eq!(map.entries.len(), 2);
+        assert_eq!(map.entries[1].offset, 0x8f17a58);
+    }
+
+    #[test]
+    fn parse_fflags_root_key() {
+        let map = OffsetMap::from_offsets_json(FFFLAGS_JSON).unwrap();
+        assert_eq!(map.entries.len(), 3);
+        assert!(map.entries.contains(&OffsetEntry {
+            group: "FFlags".to_string(),
+            field: "ToFlag".to_string(),
+            offset: 48,
+            vtype: ValType::U64,
+        }));
+    }
+
+    #[test]
+    fn parse_txt() {
+        let text =
+            "// header\r\nTaskScheduler::Pointer = 0x8f17a58\r\nHumanoid::Health = 0x184\r\n";
+        let map = OffsetMap::from_offsets_txt(text).unwrap();
+        assert_eq!(map.entries.len(), 2);
+        assert_eq!(map.entries[0].group, "Humanoid");
+        assert_eq!(map.entries[0].field, "Health");
+        assert_eq!(map.entries[0].offset, 0x184);
+        assert!(OffsetMap::from_offsets_txt("no offsets here").is_err());
+    }
+
+    #[test]
+    fn parse_hpp_and_cs() {
+        let hpp = "/* offsets.hpp header comment */\ninline std::string ClientVersion = \"version-a\";\nnamespace Offsets {\nnamespace Humanoid {\ninline constexpr uintptr_t Health = 0x184; // 0x184 0x1F0\ninline constexpr uintptr_t MaxHealth = 0x1A0;\n}\n}\n";
+        let map = OffsetMap::from_source_hpc(hpp).unwrap();
+        assert_eq!(map.entries.len(), 2);
+        assert_eq!(map.entries[0].group, "Humanoid");
+        assert_eq!(map.entries[0].offset, 0x184);
+
+        let cs = "namespace Offsets {\npublic static class Humanoid {\npublic const long Health = 0x184;\n}\n}\n";
+        let map = OffsetMap::from_source_hpc(cs).unwrap();
+        assert_eq!(map.entries.len(), 1);
+        assert_eq!(map.entries[0].field, "Health");
+    }
+
+    #[test]
+    fn detect_and_apply_types() {
+        assert!(OffsetMap::detect_and_parse(SAMPLE).is_ok());
+        assert!(OffsetMap::detect_and_parse(HEX_JSON).is_ok());
+        assert!(OffsetMap::detect_and_parse("Humanoid::Health = 0x184\n").is_ok());
+        assert!(OffsetMap::detect_and_parse(&hpp_sample()).is_ok());
+        assert!(OffsetMap::detect_and_parse("garbage").is_err());
+
+        let mut map =
+            OffsetMap::from_offsets_txt("Humanoid::Health = 0x184\nHumanoid::Flags = 0x1C0\n")
+                .unwrap();
+        let types = r#"{"Types": {"Humanoid": {"Health": "float", "Flags": "Vector3", "Missing": "double"}}}"#;
+        assert_eq!(map.apply_types_json(types).unwrap(), 1);
+        assert_eq!(map.entries[0].vtype, ValType::F32);
+        assert_eq!(map.entries[1].vtype, ValType::U64);
+    }
+
+    fn hpp_sample() -> String {
+        "namespace Humanoid {\ninline constexpr uintptr_t Health = 0x184;\n}".to_string()
     }
 
     #[test]

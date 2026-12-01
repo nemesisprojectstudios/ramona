@@ -3,7 +3,29 @@ use ramona::value::{self, ValType};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let mut daemon = false;
+    let mut port = ramona::daemon::DEFAULT_PORT;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        match arg {
+            "-D" | "--daemon" => daemon = true,
+            "--port" => {
+                port = it
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or_else(|| die("--port needs a number".to_string()));
+            }
+            _ => rest.push(arg),
+        }
+    }
+    if daemon {
+        if let Err(e) = ramona::daemon::run(port) {
+            die(e);
+        }
+        return;
+    }
+    match rest.first().copied() {
         None | Some("gui") => {
             if let Err(e) = ramona::app::run() {
                 eprintln!("error: {e}");
@@ -11,8 +33,8 @@ fn main() {
             }
         }
         Some("list") => cmd_list(),
-        Some("peek") => cmd_peek(&args[1..]),
-        Some("poke") => cmd_poke(&args[1..]),
+        Some("peek") => cmd_peek(&rest[1..]),
+        Some("poke") => cmd_poke(&rest[1..]),
         _ => usage(),
     }
 }
@@ -24,15 +46,21 @@ fn usage() -> ! {
 Usage:
   ramona            launch the graphical interface (default)
   ramona gui        same as above
+  ramona -D|--daemon [--port N]
+                    serve local software over loopback TCP (default port {});
+                    JSON-lines protocol: attach, load_map, peek/poke by
+                    \"Group::Field\", list_offsets, shutdown (see README)
   ramona list
   ramona peek <pid> <addr> <type>
   ramona poke <pid> <addr> <type> <value>
 
 Types: {}
 Addresses accept decimal or 0x-prefixed hexadecimal.
-Offsetmaps use the offsets.json schema (Group -> Field -> offset); the GUI
-loads them and persists every map you give it between sessions.",
+Offsetmaps come from the offsets.imtheo.lol endpoint family (json, hex.json,
+txt, hpp, cs; plus types.json type annotations) and are auto-detected when
+loaded. The GUI persists every map you give it between sessions.",
         env!("CARGO_PKG_VERSION"),
+        ramona::daemon::DEFAULT_PORT,
         ValType::ALL
             .iter()
             .map(|t| t.name())
@@ -65,13 +93,13 @@ fn cmd_list() {
     }
 }
 
-fn cmd_peek(args: &[String]) {
+fn cmd_peek(args: &[&str]) {
     if args.len() != 3 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
-    let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
+    let addr = parse_addr(args[1]).unwrap_or_else(|e| die(e));
+    let t = parse_type(args[2]).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
     let mut buf = vec![0u8; t.size()];
     proc.read(addr, &mut buf).unwrap_or_else(|e| die(e));
@@ -81,14 +109,14 @@ fn cmd_peek(args: &[String]) {
     eprintln!("raw (LE): {}", hex.join(" "));
 }
 
-fn cmd_poke(args: &[String]) {
+fn cmd_poke(args: &[&str]) {
     if args.len() != 4 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
-    let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
-    let bytes = value::parse(t, &args[3]).unwrap_or_else(|e| die(e));
+    let addr = parse_addr(args[1]).unwrap_or_else(|e| die(e));
+    let t = parse_type(args[2]).unwrap_or_else(|e| die(e));
+    let bytes = value::parse(t, args[3]).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
     proc.write(addr, &bytes[..t.size()])
         .unwrap_or_else(|e| die(e));

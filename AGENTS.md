@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.1.0-alpha`.
+  - Current line starts at `0.2.0-alpha`.
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
   - Pre-release tag (`-alpha`) stays until the project is release-stable.
@@ -39,14 +39,20 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 ```
 src/
   main.rs             entry point: no args / `gui` launches the GUI;
+                      `-D`/`--daemon` [--port N] runs the daemon;
                       `list` / `peek` / `poke` exercise the backend via CLI
   lib.rs              library root
   app.rs              egui application: tabs (Processes / Memory / Offsetmaps),
                       uniform-sized controls, live table, value editing
+  daemon.rs           daemon mode: loopback-only TCP (default 48765),
+                      newline-delimited JSON protocol; serve(listener) is the
+                      testable core, run(port) binds + prints the listen line
   value.rs            scalar value types: parse, format, sizes (ValType),
                       address parsing (decimal / 0x hex)
   json.rs             minimal JSON parser + serializer (no serde)
-  offsetmap.rs        offsets.json parsing, ramona store schema, persistence
+  offsetmap.rs        offsetmap parsing (auto-detect: json / hex-string json /
+                      txt / hpp / cs; FFlagOffsets root key; types.json merge
+                      via apply_types_json), ramona store schema, persistence
                       in <config>/ramona/offsetmaps (list/save/load/delete)
   platform/
     mod.rs            platform-neutral surface (ProcessInfo, Process, list_processes)
@@ -54,20 +60,55 @@ src/
     windows.rs        kernel32 FFI backend (hand-rolled extern "system")
 tests/
   self_test.rs        value roundtrips + self-process read/write tests
+examples/
+  ramona_client.py    stdlib-only Python daemon client (context manager,
+                      spawn -> retry-connect -> JSON lines -> shutdown); the
+                      full text is embedded in README "Example implementations"
+docs/
+  offset-formats.md   every supported offsets.imtheo.lol endpoint + schemas
 .github/workflows/
   ci.yml              fmt/clippy/test/build on ubuntu + windows, push to main
   release.yml         on v* tags: builds both targets, attaches to Release
 ```
 
-## Offsetmap format
+## Offsetmap formats
 
-Input files follow the offsets.json schema
-(https://offsets.imtheo.lol/offsets.json): a JSON object whose top-level
-string/number keys are metadata and whose `"Offsets"` key holds
-`Group -> Field -> integer offset`. The source format carries no value
-types; ramona assigns u64 by default and the type is editable per entry in
-the GUI (offsetmaps are loaded with a module **base address**; effective
-address = base + offset).
+Input files follow the offsets.imtheo.lol endpoint family; the format is
+auto-detected by `OffsetMap::detect_and_parse`:
+
+- `offsets.json` / `fflags.json`: JSON object, metadata pairs plus an
+  `"Offsets"` or `"FFlagOffsets"` root table of `Group -> Field -> integer`.
+- `offsetshex.json` / `fflagshex.json`: same, values are `"0x.."` strings
+  (both numeric and string values are accepted).
+- `offsets.txt` / `fflags.txt`: `Group::Field = 0x<hex>` lines (fflags.txt's
+  exact bytes were never fetched — the endpoint blocks bots; the txt parser
+  is assumed to cover it).
+- `offsets.hpp` / `offsets.cs` / `fflags.hpp` / `fflags.cs`: C++/C# sources;
+  the shared hpp/cs scanner tracks `namespace`/`class` context and keeps
+  `Field = 0x<hex>;` assignments only.
+- `types.json`: `apply_types_json` merges scalar type annotations into a
+  loaded map; composite/unknown names keep the u64 default.
+- `struct.hpp`: documentation only, not parsed.
+
+See docs/offset-formats.md for the full schemas. The source format carries
+no value types; ramona assigns u64 by default and the type is editable per
+entry in the GUI (offsetmaps are loaded with a module **base address**;
+effective address = base + offset).
+
+## Daemon protocol
+
+`ramona -D` binds **127.0.0.1 only** (default port `ramona::daemon::DEFAULT_PORT`
+= 48765, override `--port N`) and speaks newline-delimited JSON: one request
+object per line with a `"cmd"` field, one response object per line with an
+`"ok"` bool. Commands: `ping`, `shutdown` (exits the daemon),
+`list_processes`, `attach{pid}` / `detach`, `load_map{content, name?}`
+(auto-detects the format, persists via save_stored, activates),
+`set_base{addr}`, `list_offsets{filter?}`, `peek{target|addr, type?}`,
+`poke{target|addr, value}`. A `target` is `"Group::Field"` resolved against
+base + offset with the entry's type; `addr` is a raw address (u64 unless
+`type` is given). State is per-daemon (one attached process, one active map);
+connections are handled sequentially. Keep the daemon GUI-independent: it
+may use platform + value + offsetmap + json only.
 
 The persisted store format is ramona's own JSON schema
 (`name`, `meta`, `entries[{group, field, offset, type}]`), written under
