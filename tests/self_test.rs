@@ -2,6 +2,15 @@ use ramona::platform;
 use ramona::value::{self, ValType};
 
 #[test]
+fn parse_addr_forms() {
+    assert_eq!(value::parse_addr("0xff").unwrap(), 255);
+    assert_eq!(value::parse_addr("0X10").unwrap(), 16);
+    assert_eq!(value::parse_addr("128").unwrap(), 128);
+    assert_eq!(value::parse_addr(" 0x0 ").unwrap(), 0);
+    assert!(value::parse_addr("zz").is_err());
+}
+
+#[test]
 fn value_parse_format_roundtrip() {
     let cases: &[(ValType, &str)] = &[
         (ValType::U8, "42"),

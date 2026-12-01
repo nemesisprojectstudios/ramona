@@ -63,6 +63,16 @@ impl ValType {
     }
 }
 
+/// Parses an address in decimal or `0x`-prefixed hexadecimal form.
+pub fn parse_addr(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid address: {s}"))
+    } else {
+        s.parse().map_err(|_| format!("invalid address: {s}"))
+    }
+}
+
 fn parse_int<T: std::str::FromStr>(
     s: &str,
     radix_parse: fn(&str, u32) -> Result<T, T::Err>,

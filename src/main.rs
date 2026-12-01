@@ -4,6 +4,12 @@ use ramona::value::{self, ValType};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None | Some("gui") => {
+            if let Err(e) = ramona::app::run() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("list") => cmd_list(),
         Some("peek") => cmd_peek(&args[1..]),
         Some("poke") => cmd_poke(&args[1..]),
@@ -16,15 +22,16 @@ fn usage() -> ! {
         "ramona v{} — RAM analyser and memory offset explorer
 
 Usage:
+  ramona            launch the graphical interface (default)
+  ramona gui        same as above
   ramona list
   ramona peek <pid> <addr> <type>
   ramona poke <pid> <addr> <type> <value>
 
 Types: {}
 Addresses accept decimal or 0x-prefixed hexadecimal.
-
-The graphical interface is under development; these commands exercise the
-memory backend directly.",
+Offsetmaps use the offsets.json schema (Group -> Field -> offset); the GUI
+loads them and persists every map you give it between sessions.",
         env!("CARGO_PKG_VERSION"),
         ValType::ALL
             .iter()
@@ -36,11 +43,7 @@ memory backend directly.",
 }
 
 fn parse_addr(s: &str) -> Result<u64, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid address: {s}"))
-    } else {
-        s.parse().map_err(|_| format!("invalid address: {s}"))
-    }
+    value::parse_addr(s)
 }
 
 fn parse_type(s: &str) -> Result<ValType, String> {

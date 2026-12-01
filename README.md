@@ -4,22 +4,29 @@ A RAM analyser and memory offset explorer, written in native Rust.
 
 ramona attaches to running processes to view, monitor, and edit their exact
 in-memory values in real time. Memory values can be paired with names or IDs
-through user-supplied **offsetmaps**, so a raw number at `0x10C` becomes
-`player_health`.
+through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
+`Humanoid::Health`.
 
 ## Status
 
-`v0.1.0-alpha` — backend and CLI are functional; the graphical interface is
-under active development.
+`v0.1.0-alpha`
 
-## Features (current)
+## Features
 
-- List running processes (`ramona list`)
-- Read live memory of any attachable process (`ramona peek`)
-- Write live memory of any attachable process (`ramona poke`)
-- Scalar value types: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool`,
-  with decimal and `0x` hexadecimal input
-- Zero runtime dependencies; hand-rolled platform layer
+- Graphical interface (egui) with tabs: **Processes**, **Memory**,
+  **Offsetmaps** — uniform-sized buttons and controls throughout
+- Attach to any running process and watch a live table of memory values
+  with auto-refresh at a configurable interval
+- Edit live memory: type a new value and press Set — written immediately
+- **Manual mode**: add any address (decimal or `0x` hex) with any scalar type
+- **Offsetmap mode**: load an offsets.json-style file; entries are shown as
+  `Group::Field` names with `effective address = base + offset`
+- Offsetmaps are persisted between sessions (`<config>/ramona/offsetmaps`);
+  every map you load is remembered, reloadable, and deletable
+- Scalar value types: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool`
+- CLI subcommands for scripting (`list`, `peek`, `poke`)
+- Minimal dependencies: egui/eframe is the only crate; platform layer and
+  JSON parser are hand-rolled
 - x86_64 Windows and x86_64 GNU/Linux
 
 ## Build
@@ -28,7 +35,42 @@ under active development.
 cargo build --release
 ```
 
-Requires only a stable Rust toolchain (1.75+). No system libraries.
+Requires only a stable Rust toolchain. No system libraries beyond OpenGL.
+
+## Usage (GUI)
+
+```sh
+ramona            # launch the GUI (default)
+```
+
+1. **Processes** — refresh, pick a process, press Attach (or attach by PID).
+2. **Memory** — add addresses manually, or load an offsetmap in the
+   Offsetmaps tab first. Watch values live (Auto + interval slider), edit a
+   value in the Edit column and press Set to write it into the target.
+3. **Offsetmaps** — load a file in the offsets.json schema (see below);
+   choose a module base address in the Memory tab. All loaded maps are
+   stored and available next session.
+
+### Offsetmap format
+
+ramona loads the schema used by https://offsets.imtheo.lol/offsets.json:
+
+```json
+{
+  "Source": "https://offsets.imtheo.lol",
+  "Dumped At": "19:53 01/12/2026",
+  "Offsets": {
+    "Humanoid": { "Health": 388, "Walkspeed": 456 },
+    "DataModel": { "Workspace": 360 }
+  }
+}
+```
+
+Top-level metadata is displayed; `Offsets` maps `Group -> Field -> offset`.
+Offsets have no types in this format, so ramona defaults them to `u64`;
+change the type per row in the GUI (the choice is saved with the map).
+Set the module base address in the Memory tab; each row's effective address
+is `base + offset`.
 
 ## Usage (CLI)
 
@@ -37,8 +79,6 @@ ramona list                       # show running processes
 ramona peek <pid> 0x7ffc00 f32    # read a value
 ramona poke <pid> 0x7ffc00 u32 99 # write a value
 ```
-
-Addresses accept decimal or `0x`-prefixed hexadecimal.
 
 ## Platform permissions
 
@@ -49,17 +89,11 @@ Addresses accept decimal or `0x`-prefixed hexadecimal.
   with elevated rights.
 - **Windows:** many targets require running ramona as administrator.
 
-## Offsetmaps
-
-Offsetmaps map names/IDs to memory offsets and value types. They are
-user-loadable, shareable files; ramona persists the list of known offsetmaps
-between sessions. (File format is being finalised — see AGENTS.md for
-project conventions.)
-
 ## Development
 
 See [AGENTS.md](AGENTS.md) for project rules (minimal dependencies, direct
-commits to `main`, versioning policy) and architecture notes.
+commits to `main`, versioning policy), architecture notes, and the release
+checklist.
 
 ## License
 
