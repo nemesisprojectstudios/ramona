@@ -1,0 +1,149 @@
+//! Windows backend: kernel32 via hand-rolled FFI (no windows-sys/winapi dependency).
+
+use super::ProcessInfo;
+
+type Handle = isize;
+
+const INVALID_HANDLE_VALUE: Handle = -1;
+const TH32CS_SNAPPROCESS: u32 = 0x2;
+const PROCESS_ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x1000;
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+extern "system" {
+    fn OpenProcess(desired_access: u32, inherit_handle: i32, pid: u32) -> Handle;
+    fn CloseHandle(handle: Handle) -> i32;
+    fn ReadProcessMemory(
+        process: Handle,
+        base: *const u8,
+        buffer: *mut u8,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+    fn WriteProcessMemory(
+        process: Handle,
+        base: *mut u8,
+        buffer: *const u8,
+        size: usize,
+        written: *mut usize,
+    ) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+    fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+}
+
+fn utf16_to_string(w: &[u16]) -> String {
+    let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..len])
+}
+
+pub struct Process {
+    pid: u32,
+    handle: Handle,
+}
+
+impl Process {
+    pub fn open(pid: u32) -> Result<Process, String> {
+        let handle = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
+        if handle == 0 {
+            return Err(format!(
+                "OpenProcess({pid}) failed (target may need admin rights or is protected)"
+            ));
+        }
+        Ok(Process { pid, handle })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut got = 0usize;
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.handle,
+                addr as *const u8,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut got,
+            )
+        };
+        if ok == 0 || got != buf.len() {
+            return Err(format!(
+                "read {addr:#x} failed (unreadable region or access denied)"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn write(&self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let mut put = 0usize;
+        let ok = unsafe {
+            WriteProcessMemory(
+                self.handle,
+                addr as *mut u8,
+                data.as_ptr(),
+                data.len(),
+                &mut put,
+            )
+        };
+        if ok == 0 || put != data.len() {
+            return Err(format!(
+                "write {addr:#x} failed (region not writable or access denied)"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err("CreateToolhelp32Snapshot failed".to_string());
+    }
+    let mut out = Vec::new();
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            out.push(ProcessInfo {
+                pid: entry.th32_process_id,
+                name: utf16_to_string(&entry.sz_exe_file),
+            });
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snapshot) };
+    out.sort_by_key(|p| p.pid);
+    Ok(out)
+}

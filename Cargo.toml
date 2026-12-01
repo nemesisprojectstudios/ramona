@@ -1,0 +1,15 @@
+[package]
+name = "ramona"
+version = "0.1.0-alpha"
+edition = "2021"
+description = "A RAM analyser and memory offset explorer"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/nemesisprojectstudios/ramona"
+readme = "README.md"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
