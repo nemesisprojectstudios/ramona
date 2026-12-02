@@ -314,14 +314,26 @@ impl App {
             return;
         };
         let base = self.base();
+        let mut readable = 0usize;
         for entry in &mut self.entries {
             let addr = entry.effective_addr(base);
             let mut buf = [0u8; 8];
             let size = entry.vtype.size();
             entry.value = match process.read(addr, &mut buf[..size]) {
-                Ok(()) => value::format(entry.vtype, &buf),
+                Ok(()) => {
+                    readable += 1;
+                    value::format(entry.vtype, &buf)
+                }
                 Err(_) => "unreadable".to_string(),
             };
+        }
+        if !self.entries.is_empty() && readable == 0 {
+            self.set_status(format!(
+                "0/{} values readable — the addresses are not mapped in the \
+                 target; with a map, check the module base (CLI: ramona \
+                 regions <pid> lists valid ranges)",
+                self.entries.len()
+            ));
         }
     }
 

@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
 
-use super::ProcessInfo;
+use super::{MemRegion, ProcessInfo};
 
 enum Backend {
     Local { mem: File },
@@ -85,8 +85,13 @@ impl Process {
                 let mut mem = mem;
                 mem.seek(SeekFrom::Start(addr))
                     .map_err(|e| format!("seek {addr:#x}: {e}"))?;
-                mem.read_exact(buf)
-                    .map_err(|e| format!("read {addr:#x}: {e} (unreadable region?)"))
+                mem.read_exact(buf).map_err(|e| {
+                    format!(
+                        "read {addr:#x}: {e} (address not mapped in the target? \
+                         list valid ranges with: ramona regions {})",
+                        self.pid
+                    )
+                })
             }
             Backend::Remote(remote) => remote.read(addr, buf),
         }
@@ -99,7 +104,11 @@ impl Process {
                 mem.seek(SeekFrom::Start(addr))
                     .map_err(|e| format!("seek {addr:#x}: {e}"))?;
                 mem.write_all(data).map_err(|e| {
-                    format!("write {addr:#x}: {e} (region not writable or opened read-only)")
+                    format!(
+                        "write {addr:#x}: {e} (region not writable, opened read-only, \
+                         or not mapped? see: ramona regions {})",
+                        self.pid
+                    )
                 })
             }
             Backend::Remote(remote) => remote.write(addr, data),
@@ -122,61 +131,54 @@ impl RemoteMem {
             .map_err(|e| format!("cannot locate own binary: {e}"))?
             .to_string_lossy()
             .to_string();
-        let agent = spawn_tty_agent();
         eprintln!(
-            "ramona: waiting for polkit authorization for pid {pid} \
-             — a dialog or terminal prompt should appear (up to 2 minutes)…"
+            "ramona: waiting for polkit authorization for pid {pid} — \
+             a dialog or terminal prompt should appear (up to 2 minutes)…"
         );
-        let mut child = Command::new("pkexec")
-            .arg("sh")
-            .arg("-c")
-            .arg(format!(
-                "exec '{}' --daemon --port {port}",
-                shell_quote(&exe)
-            ))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "cannot run pkexec: {e} (is polkit installed? an authentication \
-                     agent such as polkit-gnome, polkit-kde-agent or lxpolkit \
-                     must be running in your desktop session)"
-                )
-            })?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        loop {
-            if let Some(status) = child.try_wait().ok().flatten() {
-                return Err(format!(
-                    "polkit authorization ended early (exit status: {status}). \
-                     Hint: is a polkit authentication agent running in your \
-                     session? Without one, pkexec has no way to ask for your \
-                     password (ramona also tried pkttyagent as a fallback)."
-                ));
+        // Phase 1: plain pkexec — the desktop's polkit agent (if any) shows
+        // its dialog. Only if that fails and stdin is a terminal do we
+        // register a pkttyagent fallback (phase 2): spawning it
+        // unconditionally would replace the session's desktop agent, and its
+        // password prompt would go to a hidden stderr.
+        let mut agent = None;
+        let result = match pkexec_daemon(&exe, port) {
+            Ok(ok) => Ok(ok),
+            Err(e1) => {
+                if !stdin_is_tty() {
+                    Err(format!(
+                        "{e1}. Hint: no desktop polkit agent answered. Install your \
+                         desktop's authentication agent (polkit-gnome, polkit-kde-agent, \
+                         lxpolkit, …) or run ramona from a terminal, where a terminal \
+                         prompt can be used."
+                    ))
+                } else {
+                    eprintln!(
+                        "ramona: no polkit dialog appeared — retrying with a \
+                         terminal prompt (pkttyagent)…"
+                    );
+                    agent = spawn_tty_agent();
+                    pkexec_daemon(&exe, port)
+                }
             }
-            match std::net::TcpStream::connect(("127.0.0.1", port)) {
-                Ok(stream) => {
-                    let remote = RemoteMem {
-                        child: RefCell::new(child),
-                        agent: RefCell::new(agent),
-                        stream: RefCell::new(BufReader::new(stream)),
-                    };
-                    remote
-                        .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
-                        .map_err(|e| format!("elevated helper refused pid {pid}: {e}"))?;
-                    return Ok(remote);
+        };
+        match result {
+            Ok((child, stream)) => {
+                let remote = RemoteMem {
+                    child: RefCell::new(child),
+                    agent: RefCell::new(agent),
+                    stream: RefCell::new(BufReader::new(stream)),
+                };
+                remote
+                    .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
+                    .map_err(|e| format!("elevated helper refused pid {pid}: {e}"))?;
+                Ok(remote)
+            }
+            Err(e) => {
+                if let Some(mut a) = agent {
+                    let _ = a.kill();
+                    let _ = a.wait();
                 }
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                Err(_) => {
-                    return Err(
-                        "timed out waiting for the polkit authorization (2 minutes). \
-                         Hint: is a polkit authentication agent running in your \
-                         desktop session?"
-                            .to_string(),
-                    )
-                }
+                Err(e)
             }
         }
     }
@@ -270,6 +272,60 @@ fn spawn_tty_agent() -> Option<Child> {
         .ok()
 }
 
+/// One pkexec attempt: starts the elevated daemon and returns its child
+/// handle plus a connected stream once it is listening. Fails when pkexec
+/// exits first or the 2 minute polkit-dialog deadline passes.
+fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), String> {
+    let mut child = Command::new("pkexec")
+        .arg("sh")
+        .arg("-c")
+        .arg(format!(
+            "exec '{}' --daemon --port {port}",
+            shell_quote(exe)
+        ))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot run pkexec: {e} (is polkit installed? an authentication \
+                 agent such as polkit-gnome, polkit-kde-agent or lxpolkit \
+                 must be running in your desktop session)"
+            )
+        })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait().ok().flatten() {
+            return Err(format!(
+                "polkit authorization ended early (exit status: {status})"
+            ));
+        }
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => return Ok((child, stream)),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "timed out waiting for the polkit authorization (2 minutes). \
+                     Hint: is a polkit authentication agent running in your \
+                     desktop session?"
+                        .to_string(),
+                );
+            }
+        }
+    }
+}
+
+fn stdin_is_tty() -> bool {
+    extern "C" {
+        fn isatty(fd: i32) -> i32;
+    }
+    unsafe { isatty(0) == 1 }
+}
+
 fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .map(|l| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string()))
@@ -298,12 +354,52 @@ fn encode_hex(bytes: &[u8]) -> String {
     format!("0x{value:x}")
 }
 
+/// Decodes the daemon's `hex` reply: raw little-endian bytes as plain hex
+/// pairs (e.g. bytes 00 00 c6 42 -> "0000c642"). Not an address — parsing
+/// it with parse_addr would silently misread it as decimal.
 fn decode_hex(hex: &str, buf: &mut [u8]) -> Result<(), String> {
-    let value = crate::value::parse_addr(hex)?;
+    if hex.len() != buf.len() * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("bad hex payload from helper: {hex:?}"));
+    }
     for (i, byte) in buf.iter_mut().enumerate() {
-        *byte = (value >> (i * 8)) as u8;
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|e| format!("bad hex payload from helper: {e}"))?;
     }
     Ok(())
+}
+
+/// Readable/writable memory ranges of a process, from /proc/<pid>/maps.
+pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).map_err(|e| {
+        format!("cannot read /proc/{pid}/maps: {e} (process gone or no permission)")
+    })?;
+    Ok(parse_maps(&text))
+}
+
+/// Parses /proc/<pid>/maps content: lines of
+/// `start-end perms offset dev inode pathname`.
+fn parse_maps(text: &str) -> Vec<MemRegion> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let range = fields.next()?;
+            let perms = fields.next()?.to_string();
+            let (start, end) = range.split_once('-')?;
+            let start = u64::from_str_radix(start, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            let name = fields.skip(3).collect::<Vec<_>>().join(" ");
+            Some(MemRegion {
+                start,
+                end,
+                perms,
+                name: if name.is_empty() {
+                    "[anon]".to_string()
+                } else {
+                    name
+                },
+            })
+        })
+        .collect()
 }
 
 /// Parent pid from /proc/<pid>/stat (field after the state, past `comm`).
@@ -431,14 +527,36 @@ mod tests {
         let bytes = [0x78, 0x56, 0x34, 0x12, 0xbe, 0xba, 0xfe, 0xca];
         let hex = encode_hex(&bytes);
         assert_eq!(hex, "0xcafebabe12345678");
+
         let mut out = [0u8; 8];
-        decode_hex(&hex, &mut out).unwrap();
+        decode_hex("78563412bebafeca", &mut out).unwrap();
         assert_eq!(out, bytes);
 
         let mut out = [0u8; 4];
-        decode_hex("0xdeadbeef", &mut out).unwrap();
-        assert_eq!(out, [0xef, 0xbe, 0xad, 0xde]);
+        decode_hex("deadbeef", &mut out).unwrap();
+        assert_eq!(out, [0xde, 0xad, 0xbe, 0xef]);
         assert!(decode_hex("nope", &mut out).is_err());
+        assert!(decode_hex("0xdeadbeef", &mut out).is_err());
+        assert!(decode_hex("deadbee", &mut out).is_err());
+    }
+
+    #[test]
+    fn parses_proc_maps() {
+        let text = concat!(
+            "562f85226000-562f85228000 r--p 00000000 00:2a 1311452      /usr/bin/sleep\n",
+            "562f85228000-562f8522d000 r-xp 00002000 00:2a 1311452      /usr/bin/sleep\n",
+            "7ffd1a3a1000-7ffd1a3c2000 rw-p 00000000 00:00 0            [stack]\n",
+            "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0    [vsyscall]\n"
+        );
+        let regions = parse_maps(text);
+        assert_eq!(regions.len(), 4);
+        assert_eq!(regions[0].start, 0x562f85226000);
+        assert_eq!(regions[0].end, 0x562f85228000);
+        assert_eq!(regions[0].perms, "r--p");
+        assert_eq!(regions[0].name, "/usr/bin/sleep");
+        assert_eq!(regions[2].name, "[stack]");
+        assert_eq!(regions[3].perms, "--xp");
+        assert!(parse_maps("garbage").is_empty());
     }
 
     #[test]

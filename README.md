@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.2.3-alpha`
+`v0.2.4-alpha`
 
 ## Features
 
@@ -103,11 +103,17 @@ endpoint, its schema, and the auto-detection rules.
 
 ```sh
 ramona list                                # show running processes
+ramona regions <pid>                       # valid readable ranges (use these!)
 ramona peek <pid> 0x7ffc00 f32             # read a value
 ramona poke <pid> 0x7ffc00 u32 99          # write a value
 ramona table <pid> 0x7ffc00 f32 8 4        # live table: 8 rows, stride 4
 ramona -C                                  # interactive mode
 ramona -CS                                 # interactive + safe mode lock
+
+`peek`/`poke`/`table` need addresses that are **actually mapped** in the
+target — an unmapped address reads as `unreadable`, it is not a ramona
+failure. Use `ramona regions <pid>` to list every readable range with its
+permissions and backing file, and pick addresses from there.
 ```
 
 `table` prints `count` rows of live values starting at `addr` (default
@@ -135,7 +141,8 @@ editing:
 ```
 
 Commands: `list`, `attach <pid>`, `detach`, `status`, `peek`, `poke`,
-`table`, `map`, `offsets`, `watch`, `verbose`, `help [command]`, `quit`.
+`table`, `regions`, `map`, `offsets`, `watch`, `verbose`,
+`help [command]`, `quit`.
 Every command accepts `-h` (usage) and `-v` (verbose output, including
 verbose errors as the command runs; `table -v` shows the underlying
 error for unreadable addresses). Editing keys: up/down cycle history,

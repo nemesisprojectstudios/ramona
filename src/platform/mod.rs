@@ -15,6 +15,16 @@ pub struct ProcessInfo {
     pub privileged: bool,
 }
 
+/// One memory mapping of a process: half-open range [start, end), access
+/// permissions ("rwx"), and backing file name when known.
+#[derive(Clone, Debug)]
+pub struct MemRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: String,
+    pub name: String,
+}
+
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod imp;
@@ -23,7 +33,7 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
-pub use imp::{list_processes, Process};
+pub use imp::{list_processes, memory_regions, Process};
 
 #[cfg(target_os = "linux")]
 pub use imp::prepare_gui_env;

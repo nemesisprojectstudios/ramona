@@ -85,6 +85,7 @@ fn main() {
         Some("peek") => cmd_peek(&rest[1..]),
         Some("poke") => cmd_poke(&rest[1..]),
         Some("table") => cmd_table(&rest[1..]),
+        Some("regions") => cmd_regions(&rest[1..]),
         Some("-C") | Some("--cli") | Some("cli") => cmd_cli(),
         _ => usage(),
     }
@@ -137,6 +138,8 @@ Usage:
   ramona poke <pid> <addr> <type> <value>
   ramona table <pid> <addr> <type> <count> [stride]
                     live table of values at <count> addresses, like the GUI
+  ramona regions <pid>
+                    list the readable/writable memory ranges of the process
   ramona -C|--cli [flags]
                     interactive mode (list/attach/peek/poke/table/map/watch)
 
@@ -231,6 +234,48 @@ fn cmd_poke(args: &[String]) {
     proc.write(addr, &bytes[..t.size()])
         .unwrap_or_else(|e| die(e));
     println!("wrote {} {} to {addr:#x}", args[3], t.name());
+}
+
+fn cmd_regions(args: &[String]) {
+    if args.len() != 1 {
+        usage();
+    }
+    let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
+    let regions = platform::memory_regions(pid).unwrap_or_else(|e| die(e));
+    print_regions(&regions);
+}
+
+/// Shared regions table for the CLI and interactive mode.
+fn print_regions(regions: &[platform::MemRegion]) {
+    println!(
+        "{:>18}  {:>18}  {:>9}  {:>4}  NAME",
+        "START", "END", "SIZE", "RWX"
+    );
+    for r in regions {
+        println!(
+            "{:>18}  {:>18}  {:>9}  {:>4}  {}",
+            format!("{:#x}", r.start),
+            format!("{:#x}", r.end),
+            human_size(r.end - r.start),
+            &r.perms[..3.min(r.perms.len())],
+            r.name
+        );
+    }
+}
+
+/// 8192 -> "8.0K", 536870912 -> "512.0M".
+fn human_size(bytes: u64) -> String {
+    const K: u64 = 1024;
+    let b = bytes as f64;
+    if bytes >= K * K * K {
+        format!("{:.1}G", b / ((K * K * K) as f64))
+    } else if bytes >= K * K {
+        format!("{:.1}M", b / ((K * K) as f64))
+    } else if bytes >= K {
+        format!("{:.1}K", b / (K as f64))
+    } else {
+        format!("{bytes}")
+    }
 }
 
 fn cmd_table(args: &[String]) {
@@ -581,6 +626,31 @@ impl CliState {
                 },
                 _ => println!("usage: {}", cmd_usage("map").unwrap_or_default()),
             },
+            "regions" => {
+                let pid = match args.first().map(|s| s.to_string()) {
+                    Some(p) => match p.parse::<u32>() {
+                        Ok(pid) => pid,
+                        Err(_) => {
+                            println!("error: invalid pid: {p}");
+                            return true;
+                        }
+                    },
+                    None => match self.proc.as_ref() {
+                        Some(p) => p.pid(),
+                        None => {
+                            println!("error: not attached (attach first or use: regions <pid>)");
+                            return true;
+                        }
+                    },
+                };
+                match platform::memory_regions(pid) {
+                    Ok(regions) => {
+                        println!("{} regions of pid {pid}:", regions.len());
+                        print_regions(&regions);
+                    }
+                    Err(e) => println!("error: {e}"),
+                }
+            }
             "offsets" => match &self.map {
                 None => println!("no offsetmap loaded (use: map <file>)"),
                 Some(m) => {
@@ -746,6 +816,7 @@ fn cmd_usage(cmd: &str) -> Option<&'static str> {
         }
         "map" => Some("map <file>  |  map"),
         "offsets" => Some("offsets [filter]"),
+        "regions" => Some("regions [pid]"),
         "watch" => Some("watch <addr> <type> [interval]  |  watch <Group::Field> [interval]"),
         "verbose" => Some("verbose"),
         "help" => Some("help [command]"),

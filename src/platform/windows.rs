@@ -1,6 +1,6 @@
 //! Windows backend: kernel32 via hand-rolled FFI (no windows-sys/winapi dependency).
 
-use super::ProcessInfo;
+use super::{MemRegion, ProcessInfo};
 
 type Handle = isize;
 
@@ -42,6 +42,90 @@ extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    fn VirtualQueryEx(
+        process: Handle,
+        address: *const u8,
+        buffer: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
+}
+
+const MEM_COMMIT: u32 = 0x1000;
+
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    alignment1: u32,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+    alignment2: u32,
+}
+
+/// Committed memory ranges of a process, via VirtualQueryEx. Region names
+/// would need module-walking FFI and are left empty.
+pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
+    let handle = unsafe { OpenProcess(0x0400 | 0x0010, 0, pid) };
+    if handle == 0 {
+        return Err(format!(
+            "OpenProcess({pid}) failed (target may need admin rights or is protected)"
+        ));
+    }
+    let mut regions = Vec::new();
+    let mut address = 0usize;
+    let mut mbi = MemoryBasicInformation {
+        base_address: 0,
+        allocation_base: 0,
+        allocation_protect: 0,
+        alignment1: 0,
+        region_size: 0,
+        state: 0,
+        protect: 0,
+        type_: 0,
+        alignment2: 0,
+    };
+    loop {
+        let got = unsafe {
+            VirtualQueryEx(
+                handle,
+                address as *const u8,
+                &mut mbi,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if got == 0 {
+            break;
+        }
+        if mbi.state == MEM_COMMIT {
+            regions.push(MemRegion {
+                start: mbi.base_address as u64,
+                end: mbi.base_address.wrapping_add(mbi.region_size) as u64,
+                perms: protect_perms(mbi.protect).to_string(),
+                name: String::new(),
+            });
+        }
+        address = mbi.base_address.wrapping_add(mbi.region_size);
+        if mbi.region_size == 0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    Ok(regions)
+}
+
+/// PAGE_* protection to rwx-style string.
+fn protect_perms(protect: u32) -> &'static str {
+    match protect {
+        0x02 => "r--",
+        0x04 | 0x08 => "rw-",
+        0x10 => "--x",
+        0x20 => "r-x",
+        0x40 | 0x80 => "rwx",
+        _ => "---",
+    }
 }
 
 /// OS processes users must not tamper with (blocklist; ownership tokens

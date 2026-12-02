@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.2.3-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.2.4-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -67,14 +67,19 @@ src/
                       unix (termios/poll via hand-rolled extern "C", no
                       libc crate), history, cursor movement, word delete;
                       decode() is the pure, tested key decoder; falls back
-                      to plain read_line when stdin is not a tty
+                      to plain read_line when stdin is not a tty. Bytes are
+                      read through the raw fd (ManuallyDrop<File> over fd 0,
+                      NO std stdin buffering) — a buffered reader swallows
+                      escape sequences on the first 1-byte read and breaks
+                      arrow keys; do not reintroduce stdin() here
   offsetmap.rs        offsetmap parsing (auto-detect: json / hex-string json /
                       txt / hpp / cs; FFlagOffsets root key; types.json merge
                       via apply_types_json), ramona store schema, persistence
                       in <config>/ramona/offsetmaps (list/save/load/delete)
   platform/
     mod.rs            platform-neutral surface (ProcessInfo, Process,
-                      list_processes, prepare_gui_env no-op off Linux)
+                      list_processes, memory_regions/MemRegion,
+                      prepare_gui_env no-op off Linux)
     linux.rs          /proc/<pid>/mem backend (std only); ProcessInfo carries
                       ppid (/proc/<pid>/stat) and privileged (dir uid == 0);
                       Process is an enum: Local (/proc file) or Remote
@@ -84,11 +89,18 @@ src/
                       (polkit agent dialog), attaches over the loopback JSON
                       protocol and proxies peek/poke via size-mapped scalar
                       types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts the helper
-                      down. RemoteMem::spawn registers a pkttyagent fallback
-                      agent (best effort), prints a "waiting for polkit
-                      authorization" notice on stderr, and fails after a
-                      2 minute deadline with an agent hint; Process::open
-                      must never block the GUI thread (app.rs runs it on a
+                      down. RemoteMem::spawn tries plain pkexec FIRST (the
+                      desktop agent shows its dialog) and only registers a
+                      pkttyagent fallback when that fails AND stdin is a
+                      tty — spawning pkttyagent unconditionally displaces
+                      the session's desktop agent and its prompt goes to a
+                      hidden stderr, so no dialog ever appears; deadline
+                      2 minutes with an agent hint. The daemon's peek reply
+                      "hex" field is RAW little-endian byte pairs without a
+                      0x prefix ("0000c642"); decode_hex parses hex pairs,
+                      never parse_addr (which would read it as decimal and
+                      corrupt every elevated read). Process::open must
+                      never block the GUI thread (app.rs runs it on a
                       worker thread). read_only() reports an open without
                       write access (GUI/CLI show a read-only badge).
                       prepare_gui_env() rebuilds the desktop session

@@ -4,7 +4,43 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
-## v0.2.3-alpha (unreleased)
+## v0.2.4-alpha (unreleased)
+
+### Fixed
+
+- **Arrow keys / line editing** (`ramona -C`): up/down/left/right/home/end
+  produced literal `[A [B [C [D` text. Cause: std's buffered stdin
+  swallowed the whole escape sequence on the first 1-byte read, so the
+  poll-based escape detection never saw the continuation bytes. ramona now
+  reads the terminal through the raw file descriptor (no buffering) so
+  escape sequences are assembled correctly.
+- **Polkit dialogs never shown**: ramona registered its pkttyagent fallback
+  *before* asking polkit, which displaced the desktop's own authentication
+  agent for the session, and the fallback's password prompt went to a
+  hidden stderr — so no prompt of any kind appeared. Now the desktop agent
+  is always tried first (its dialog shows); the pkttyagent terminal prompt
+  is only registered when that fails *and* ramona is running in a terminal.
+- **Garbage reads through polkit elevation**: the daemon replies with the
+  `hex` field as raw little-endian byte pairs (no `0x`), but the elevated
+  path parsed it as a number (decimal), silently corrupting every value
+  read through the polkit helper. The payload is now decoded as hex bytes.
+- Read/write errors now name the likely cause and the fix: "address not
+  mapped in the target? list valid ranges with: ramona regions <pid>".
+
+### Added
+
+- **`regions` command** (CLI `ramona regions <pid>` and interactive
+  `regions [pid]`): lists the readable/writable memory ranges of a process
+  (`/proc/<pid>/maps` on Linux, VirtualQueryEx on Windows) so peek/poke/
+  table targets can be picked from real, mapped addresses. Addresses
+  outside these ranges are what made reads fail — the memory backend
+  itself verifies correct cross-process reads in the daemon end-to-end
+  test (ELF header peek).
+- GUI: when every entry in the Memory tab is unreadable, the status bar
+  now explains that the addresses are not mapped in the target and points
+  at the module base / `ramona regions`.
+
+## v0.2.3-alpha
 
 ### Fixed
 

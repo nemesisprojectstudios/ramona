@@ -47,9 +47,59 @@ fn daemon_ping_and_shutdown() {
     let unknown = roundtrip(&mut stream, r#"{"cmd":"nope"}"#);
     assert_eq!(unknown.get("ok"), Some(&Json::Bool(false)));
 
+    peek_mapped_memory(&mut stream);
+
     roundtrip(&mut stream, r#"{"cmd":"shutdown"}"#);
     let status = child.wait().expect("wait daemon");
     assert!(status.success(), "daemon exit status: {status}");
+}
+
+/// Attaches the daemon to a *different* process (the daemon itself, found
+/// through list_processes) and peeks a definitely-mapped address: the ELF
+/// header of the binary's first mapping (7f 45 4c 46). Exercises the real
+/// open/seek/read path across processes, not just self-reads.
+#[cfg(target_os = "linux")]
+fn peek_mapped_memory(stream: &mut TcpStream) {
+    let procs = roundtrip(stream, r#"{"cmd":"list_processes"}"#);
+    let Json::Arr(items) = procs.get("processes").expect("processes") else {
+        panic!("processes is not an array");
+    };
+    let mut daemon_pid = None;
+    for item in items {
+        let name = item.get("name").and_then(Json::as_str).unwrap_or("");
+        if name == "ramona" || name == "daemon_bin" {
+            if let Some(pid) = item.get("pid").and_then(Json::as_u64) {
+                daemon_pid = Some(pid as u32);
+            }
+        }
+    }
+    let Some(pid) = daemon_pid else {
+        panic!("daemon binary not found in its own process list");
+    };
+    assert_eq!(
+        roundtrip(stream, &format!(r#"{{"cmd":"attach","pid":{pid}}}"#)).get("ok"),
+        Some(&Json::Bool(true))
+    );
+
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+    let first = maps.lines().next().expect("first mapping");
+    let base = u64::from_str_radix(first.split('-').next().unwrap(), 16).unwrap();
+
+    let reply = roundtrip(
+        stream,
+        &format!(r#"{{"cmd":"peek","addr":"{base:#x}","type":"u32"}}"#),
+    );
+    assert_eq!(reply.get("ok"), Some(&Json::Bool(true)), "peek: {reply:?}");
+    assert_eq!(
+        reply.get("hex").and_then(Json::as_str),
+        Some("7f454c46"),
+        "ELF magic at the binary's base"
+    );
+
+    let bad = roundtrip(stream, r#"{"cmd":"peek","addr":"0x1000","type":"u8"}"#);
+    assert_eq!(bad.get("ok"), Some(&Json::Bool(false)));
+
+    let _ = roundtrip(stream, r#"{"cmd":"detach"}"#);
 }
 
 fn roundtrip(stream: &mut TcpStream, request: &str) -> Json {

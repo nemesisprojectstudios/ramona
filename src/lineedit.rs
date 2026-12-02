@@ -7,6 +7,8 @@
 #[cfg(unix)]
 mod unix {
     use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::{fs::File, mem::ManuallyDrop};
 
     const STDIN: i32 = 0;
     const TCSANOW: i32 = 0;
@@ -56,6 +58,43 @@ mod unix {
             revents: 0,
         };
         unsafe { poll(&mut fds, 1, ms) > 0 && (fds.revents & 1) != 0 }
+    }
+
+    /// Byte-level input for key decoding. The tty source reads the file
+    /// descriptor directly (raw `read`, no buffering) so that `poll` on the
+    /// same fd stays authoritative — a buffered reader would swallow whole
+    /// escape sequences on the first 1-byte read and break arrow keys.
+    trait ByteSource {
+        fn read_byte(&mut self) -> Option<u8>;
+        fn ready(&mut self, ms: i32) -> bool;
+    }
+
+    struct TtySource {
+        /// Raw fd 0 without std's buffering (ManuallyDrop: we do not own
+        /// the descriptor).
+        file: ManuallyDrop<File>,
+    }
+
+    impl TtySource {
+        fn new() -> TtySource {
+            TtySource {
+                file: ManuallyDrop::new(unsafe { File::from_raw_fd(STDIN) }),
+            }
+        }
+    }
+
+    impl ByteSource for TtySource {
+        fn read_byte(&mut self) -> Option<u8> {
+            let mut b = 0u8;
+            match self.file.read(std::slice::from_mut(&mut b)) {
+                Ok(1) => Some(b),
+                _ => None,
+            }
+        }
+
+        fn ready(&mut self, ms: i32) -> bool {
+            stdin_ready(ms)
+        }
     }
 
     /// Restores the original terminal attributes on drop.
@@ -191,33 +230,24 @@ mod unix {
         }
     }
 
-    fn read_key(input: &mut impl Read) -> Option<Key> {
-        let mut one = [0u8; 1];
-        match input.read(&mut one) {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
-        }
-        if one[0] != 0x1b {
-            let (key, _) = decode(&one);
-            return Some(key.unwrap_or(Key::Ignore));
-        }
+    /// Reads one key, assembling escape sequences as they arrive.
+    fn read_key(src: &mut dyn ByteSource) -> Option<Key> {
+        let first = src.read_byte()?;
         let mut buf = [0u8; 16];
-        buf[0] = 0x1b;
+        buf[0] = first;
         let mut len = 1;
         loop {
             let (key, used) = decode(&buf[..len]);
             if used > 0 {
                 return Some(key.unwrap_or(Key::Ignore));
             }
-            if len >= buf.len() || !stdin_ready(25) {
+            if len >= buf.len() || !src.ready(25) {
                 return Some(Key::Esc);
             }
-            let mut next = [0u8; 1];
-            match input.read(&mut next) {
-                Ok(0) | Err(_) => return Some(Key::Esc),
-                Ok(_) => {}
-            }
-            buf[len] = next[0];
+            let Some(b) = src.read_byte() else {
+                return Some(Key::Esc);
+            };
+            buf[len] = b;
             len += 1;
         }
     }
@@ -369,13 +399,12 @@ mod unix {
             return read_line_plain(prompt);
         }
         let _guard = RawGuard::new()?;
-        let mut input = std::io::stdin();
         let mut ed = Editor::new();
         let mut idx: Option<usize> = None;
         let mut stash = String::new();
         redraw(prompt, &ed);
         loop {
-            match read_key(&mut input) {
+            match read_key(&mut TtySource::new()) {
                 None => {
                     println!();
                     return None;
@@ -504,6 +533,54 @@ mod unix {
             assert_eq!(ed.buf, "<abXc");
             ed.backspace();
             assert_eq!(ed.buf, "<abX");
+        }
+
+        #[test]
+        fn read_key_assembles_escape_sequences() {
+            struct Fake {
+                bytes: Vec<u8>,
+            }
+            impl ByteSource for Fake {
+                fn read_byte(&mut self) -> Option<u8> {
+                    if self.bytes.is_empty() {
+                        None
+                    } else {
+                        Some(self.bytes.remove(0))
+                    }
+                }
+                fn ready(&mut self, _ms: i32) -> bool {
+                    !self.bytes.is_empty()
+                }
+            }
+            let mut src = Fake {
+                bytes: b"\x1b[A".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Up));
+            let mut src = Fake {
+                bytes: b"\x1b[D".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Left));
+            let mut src = Fake {
+                bytes: b"\x1b[3~".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Delete));
+            let mut src = Fake {
+                bytes: b"\x08".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::DeleteWord));
+            let mut src = Fake {
+                bytes: b"\x1b".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Esc));
+            let mut src = Fake {
+                bytes: b"\x1b[".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Esc));
+            let mut src = Fake {
+                bytes: b"a\x1b[B".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::Char('a')));
+            assert_eq!(read_key(&mut src), Some(Key::Down));
         }
 
         #[test]
