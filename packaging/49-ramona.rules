@@ -1,0 +1,16 @@
+// Optional: allow ramona's polkit elevation without any password prompt.
+//
+// Install with:
+//   sudo cp packaging/49-ramona.rules /etc/polkit-1/rules.d/
+//
+// Adapt RAMONA_PATH to where your ramona binary lives (the path pkexec
+// sees is the shell wrapper when the binary is not root-owned, so match
+// on the command_line containing "ramona" instead).
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        (action.lookup("program") || "").indexOf("ramona") !== -1 &&
+        subject.isInGroups(["wheel", "sudo"])) {
+        return polkit.Result.YES;
+    }
+});

@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.2.1-alpha`
+`v0.2.2-alpha`
 
 ## Features
 
@@ -30,7 +30,11 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 - Scalar value types: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool`
 - Daemon mode (`ramona -D`): a loopback JSON server other local software can
   drive — attach, load offsetmaps, peek/poke by name, shut down on exit
-- CLI subcommands for scripting (`list`, `peek`, `poke`)
+- **polkit elevation on Linux**: run as your normal user; when a process
+  needs ptrace rights, ramona asks your polkit agent once and serves memory
+  access through a short-lived elevated helper — no `sudo` required
+- CLI subcommands for scripting (`list`, `peek`, `poke`, `table`) and an
+  interactive console (`ramona -C`, iwctl-style `[ramona]#` prompt)
 - Minimal dependencies: egui/eframe is the only crate; platform layer and
   JSON parser are hand-rolled
 - x86_64 Windows and x86_64 GNU/Linux
@@ -87,10 +91,52 @@ endpoint, its schema, and the auto-detection rules.
 ## Usage (CLI)
 
 ```sh
-ramona list                       # show running processes
-ramona peek <pid> 0x7ffc00 f32    # read a value
-ramona poke <pid> 0x7ffc00 u32 99 # write a value
+ramona list                                # show running processes
+ramona peek <pid> 0x7ffc00 f32             # read a value
+ramona poke <pid> 0x7ffc00 u32 99          # write a value
+ramona table <pid> 0x7ffc00 f32 8 4        # live table: 8 rows, stride 4
+ramona -C                                  # interactive mode
 ```
+
+`table` prints `count` rows of live values starting at `addr` (default
+stride = the type's size) with the raw little-endian bytes — the CLI twin
+of the GUI's editable memory table; edit any row with `poke`.
+
+Interactive mode shows an iwctl-style prompt:
+
+```
+[ramona]# attach 1234
+[ramona]# table 0x7ffc00000000 u64 4
+[ramona]# poke 0x7ffc00000100 f32 12.5
+[ramona]# detach
+[ramona]# quit
+```
+
+Commands: `list`, `attach <pid>`, `detach`, `status`, `peek <addr> <type>`,
+`poke <addr> <type> <value>`, `table <addr> <type> <count> [stride]`,
+`help`, `quit`.
+
+## Elevation (Linux, polkit)
+
+Run ramona as your normal user — no `sudo` needed for the GUI or CLI. When a
+process refuses access (e.g. Yama ptrace_scope, root-owned targets), ramona
+asks your desktop's **polkit agent** and spawns a short-lived elevated
+helper: a root instance of itself in daemon mode on a loopback port. All
+reads and writes are served through that helper; ramona itself never gains
+root, so the display/session problems of running GUIs under `sudo`
+disappear. The helper is shut down when you detach or exit.
+
+Authorization behavior: polkit's `auth_admin_keep` caches the grant per
+session, so repeated attaches usually do not re-prompt. For fully
+password-free elevation, install the optional rule from `packaging/`:
+
+```sh
+sudo cp packaging/49-ramona.rules /etc/polkit-1/rules.d/   # wheel/sudo users: no prompt
+```
+
+Running under `sudo` still works (ramona repoints `XAUTHORITY`/
+`XDG_RUNTIME_DIR` at the invoking user's session), but polkit elevation is
+the recommended path.
 
 ## Usage (daemon)
 
@@ -316,14 +362,8 @@ if __name__ == "__main__":
 
 - **Linux:** accessing another process's memory needs ptrace permission.
   With Yama enabled (`kernel.yama.ptrace_scope=1`), only child processes
-  qualify. To analyse unrelated processes:
-  `sudo sysctl kernel.yama.ptrace_scope=0` (session-wide), or run ramona
-  with elevated rights.
-- **Linux (sudo + GUI):** ramona detects when it runs as root under `sudo`
-  and points `XAUTHORITY`/`XDG_RUNTIME_DIR` at the invoking user's session,
-  so the GUI opens on your display instead of failing with
-  "Authorization required, but no authorization protocol specified".
-  (Plain `su` without `SUDO_USER` set is not covered — use `sudo`.)
+  qualify. To analyse unrelated processes use the polkit elevation above,
+  or adjust `kernel.yama.ptrace_scope`.
 - **Windows:** many targets require running ramona as administrator.
 
 ## Development

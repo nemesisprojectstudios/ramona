@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.2.1-alpha`.
+  - Current line starts at `0.2.2-alpha`.
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
   - Pre-release tag (`-alpha`) stays until the project is release-stable.
@@ -40,7 +40,9 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 src/
   main.rs             entry point: no args / `gui` launches the GUI;
                       `-D`/`--daemon` [--port N] runs the daemon;
-                      `list` / `peek` / `poke` exercise the backend via CLI
+                      `-C`/`--cli` runs the interactive `[ramona]#` console;
+                      `list` / `peek` / `poke` / `table` exercise the backend
+                      via CLI (CliState::exec drives interactive commands)
   lib.rs              library root
   app.rs              egui application: tabs (Processes / Memory / Offsetmaps),
                       uniform-sized controls, live table, value editing
@@ -61,8 +63,16 @@ src/
                       list_processes, prepare_gui_env no-op off Linux)
     linux.rs          /proc/<pid>/mem backend (std only); ProcessInfo carries
                       ppid (/proc/<pid>/stat) and privileged (dir uid == 0);
-                      prepare_gui_env() repoints XAUTHORITY/XDG_RUNTIME_DIR at
-                      the SUDO_USER session when running as root
+                      Process is an enum: Local (/proc file) or Remote
+                      (pkexec-elevated helper daemon); on EACCES from
+                      /proc/<pid>/mem, RemoteMem::spawn launches
+                      `pkexec sh -c "exec <self> --daemon --port <free>"`
+                      (polkit agent dialog), attaches over the loopback JSON
+                      protocol and proxies peek/poke via size-mapped scalar
+                      types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts the helper
+                      down; prepare_gui_env() repoints XAUTHORITY (home,
+                      gdm, mutter candidates) and XDG_RUNTIME_DIR at the
+                      SUDO_USER/DOAS_USER/PKEXEC_UID session when root
     windows.rs        kernel32 FFI backend (hand-rolled extern "system");
                       privileged = pid <= 4 or SYSTEM_PROCESSES name blocklist
 tests/
@@ -73,9 +83,15 @@ examples/
                       full text is embedded in README "Example implementations"
 docs/
   offset-formats.md   every supported offsets.imtheo.lol endpoint + schemas
+packaging/
+  com.nemesisprojectstudios.ramona.policy  polkit policy (auth_admin_keep)
+  49-ramona.rules                          optional password-free rule
 .github/workflows/
-  ci.yml              fmt/clippy/test/build on ubuntu + windows, push to main
-  release.yml         on v* tags: builds both targets, attaches to Release
+  ci.yml              push to main: ubuntu (fmt+clippy+test) and windows
+                      (clippy+test) in parallel, Swatinem/rust-cache, debug
+                      only — release builds live in release.yml
+  release.yml         on v* tags: builds --release both targets with
+                      rust-cache, attaches binaries to the Release
 ```
 
 ## Offsetmap formats
