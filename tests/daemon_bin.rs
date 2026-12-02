@@ -47,6 +47,7 @@ fn daemon_ping_and_shutdown() {
     let unknown = roundtrip(&mut stream, r#"{"cmd":"nope"}"#);
     assert_eq!(unknown.get("ok"), Some(&Json::Bool(false)));
 
+    #[cfg(target_os = "linux")]
     peek_mapped_memory(&mut stream);
 
     roundtrip(&mut stream, r#"{"cmd":"shutdown"}"#);
