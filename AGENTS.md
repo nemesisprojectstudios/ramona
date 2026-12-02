@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.2.4-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.3.0-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -230,3 +230,10 @@ The persisted store format is ramona's own JSON schema
 3. `git tag vX.Y.Z[-pre] && git push origin main --tags` (tag push builds
    and attaches `ramona-x86_64-linux.tar.gz` and
    `ramona-x86_64-windows.zip` to a GitHub Release).
+4. The release workflow is idempotent: a single `create-release` job owns
+   release creation (deleting any release already published for the tag
+   first), and build jobs only upload assets — never re-run `gh release
+   create` from a matrix job, that races duplicates onto the tag. To
+   re-release an existing tag, run the workflow via
+   `workflow_dispatch` with the tag as input (e.g. to rebuild assets or
+   repair a broken release) — do not delete and re-push tags.

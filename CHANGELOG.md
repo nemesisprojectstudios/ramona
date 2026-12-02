@@ -4,7 +4,27 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
-## v0.2.4-alpha (unreleased)
+## v0.3.0-alpha
+
+### Fixed
+
+- **ctrl+arrow keys typed `5D` / `5C` / `5A` / `5B`** in interactive mode:
+  the CSI decoder stopped at the first `;` of modified escape sequences
+  (`ESC [ 1 ; 5 D`), consuming the semicolon as an ignored key and letting
+  the rest leak in as literal text. The parameter list is now parsed as a
+  whole, so ctrl+left / ctrl+right (and alt+left / alt+right) jump over
+  whole words, and modified up/down (ctrl/alt+arrow) are consumed
+  silently.
+- **Duplicate releases with missing assets on a tag**: both release matrix
+  jobs raced `gh release create` on the same tag and could each publish a
+  separate release (observed on v0.2.4-alpha: one with windows assets only,
+  one with linux assets only). Release creation now runs once in a
+  dedicated `create-release` job; the build jobs only upload their assets.
+  The job also deletes any release already published for the tag before
+  creating, and the workflow gained a `workflow_dispatch` input so a tag
+  can be re-released by hand without re-pushing it.
+
+## v0.2.4-alpha
 
 ### Fixed
 

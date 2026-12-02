@@ -1,8 +1,8 @@
 //! Interactive line editing for `ramona -C`: raw-mode terminal input with
 //! command history (up/down), cursor movement (left/right/home/end),
-//! character and word deletion (backspace, ctrl+backspace/ctrl+w) on unix
-//! terminals. Falls back to plain buffered `read_line` when stdin is not a
-//! terminal or on other platforms.
+//! character and word deletion (backspace, ctrl+backspace/ctrl+w) and
+//! ctrl/alt+left/right word jumps on unix terminals. Falls back to plain
+//! buffered `read_line` when stdin is not a terminal or on other platforms.
 
 #[cfg(unix)]
 mod unix {
@@ -143,6 +143,8 @@ mod unix {
         Delete,
         Left,
         Right,
+        WordLeft,
+        WordRight,
         Home,
         End,
         Up,
@@ -194,27 +196,36 @@ mod unix {
         }
     }
 
-    /// `ESC [ <params> <final>` cursor and editing keys.
+    /// `ESC [ <params> <final>` cursor and editing keys. The parameter
+    /// list is split on `;` so modified sequences like `ESC [ 1 ; 5 D`
+    /// (ctrl+left) are consumed whole instead of leaking `5D` into the
+    /// input as literal characters.
     fn decode_csi(buf: &[u8]) -> (Option<Key>, usize) {
         let mut i = 2;
-        while i < buf.len() && buf[i].is_ascii_digit() {
+        while i < buf.len() && (buf[i].is_ascii_digit() || buf[i] == b';') {
             i += 1;
         }
         if i >= buf.len() {
             return (None, 0);
         }
-        let params: u32 = std::str::from_utf8(&buf[2..i])
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let key = match (buf[i], params) {
-            (b'A', _) => Key::Up,
-            (b'B', _) => Key::Down,
-            (b'C', _) => Key::Right,
-            (b'D', _) => Key::Left,
-            (b'H', _) | (b'~', 1) => Key::Home,
-            (b'F', _) | (b'~', 4) => Key::End,
-            (b'~', 3) => Key::Delete,
+        let raw = std::str::from_utf8(&buf[2..i]).unwrap_or("");
+        let mut params = raw.split(';').map(|p| p.parse::<u32>().unwrap_or(0));
+        let first = params.next().unwrap_or(0);
+        let modifier = params.next().unwrap_or(0);
+        let key = match (buf[i], modifier, first) {
+            (b'A', 0, 0..=1) => Key::Up,
+            (b'B', 0, 0..=1) => Key::Down,
+            (b'C', 0, 0..=1) => Key::Right,
+            (b'D', 0, 0..=1) => Key::Left,
+            (b'C', 3, _) | (b'C', 5, _) => Key::WordRight,
+            (b'D', 3, _) | (b'D', 5, _) => Key::WordLeft,
+            // urxvt encodes the modifier as the single first parameter
+            // (5 = ctrl, 3 = alt): ctrl+left is `ESC [ 5 D` there.
+            (b'C', 0, 3) | (b'C', 0, 5) => Key::WordRight,
+            (b'D', 0, 3) | (b'D', 0, 5) => Key::WordLeft,
+            (b'H', 0, _) | (b'~', 0, 1) => Key::Home,
+            (b'F', 0, _) | (b'~', 0, 4) => Key::End,
+            (b'~', 0, 3) => Key::Delete,
             _ => Key::Ignore,
         };
         (Some(key), i + 1)
@@ -329,12 +340,36 @@ mod unix {
             self.buf[..at].chars().last()
         }
 
+        fn char_at(&self, idx: usize) -> Option<char> {
+            let at = self.byte_index(idx);
+            self.buf[at..].chars().next()
+        }
+
         fn left(&mut self) {
             self.cursor = self.cursor.saturating_sub(1);
         }
 
         fn right(&mut self) {
             if self.cursor < self.chars() {
+                self.cursor += 1;
+            }
+        }
+
+        fn word_left(&mut self) {
+            while self.cursor > 0 && self.prev_char().is_some_and(char::is_whitespace) {
+                self.cursor -= 1;
+            }
+            while self.cursor > 0 && !self.prev_char().is_some_and(char::is_whitespace) {
+                self.cursor -= 1;
+            }
+        }
+
+        fn word_right(&mut self) {
+            let n = self.chars();
+            while self.cursor < n && self.char_at(self.cursor).is_some_and(char::is_whitespace) {
+                self.cursor += 1;
+            }
+            while self.cursor < n && !self.char_at(self.cursor).is_some_and(char::is_whitespace) {
                 self.cursor += 1;
             }
         }
@@ -432,6 +467,8 @@ mod unix {
                 Some(Key::Delete) => ed.delete(),
                 Some(Key::Left) => ed.left(),
                 Some(Key::Right) => ed.right(),
+                Some(Key::WordLeft) => ed.word_left(),
+                Some(Key::WordRight) => ed.word_right(),
                 Some(Key::Home) => ed.home(),
                 Some(Key::End) => ed.end(),
                 Some(Key::Up) => history_step(&mut ed, true, history, &mut idx, &mut stash),
@@ -491,6 +528,49 @@ mod unix {
             assert_eq!(decode(b"\x1b").1, 0);
             assert_eq!(key(b"\x1b\x7f"), Key::DeleteWord);
             assert_eq!(key(b"\x1bx"), Key::Esc);
+        }
+
+        #[test]
+        fn decodes_modifier_sequences() {
+            assert_eq!(key(b"\x1b[1;5D"), Key::WordLeft);
+            assert_eq!(key(b"\x1b[1;5C"), Key::WordRight);
+            assert_eq!(key(b"\x1b[1;3D"), Key::WordLeft);
+            assert_eq!(key(b"\x1b[1;3C"), Key::WordRight);
+            assert_eq!(key(b"\x1b[5D"), Key::WordLeft);
+            assert_eq!(key(b"\x1b[5C"), Key::WordRight);
+            assert_eq!(key(b"\x1b[3D"), Key::WordLeft);
+            assert_eq!(key(b"\x1b[3C"), Key::WordRight);
+            assert_eq!(key(b"\x1b[5A"), Key::Ignore);
+            assert_eq!(key(b"\x1b[5B"), Key::Ignore);
+            assert_eq!(key(b"\x1b[2D"), Key::Ignore);
+            assert_eq!(key(b"\x1b[1;5A"), Key::Ignore);
+            assert_eq!(key(b"\x1b[1;5B"), Key::Ignore);
+            assert_eq!(key(b"\x1b[1;2D"), Key::Ignore);
+            assert_eq!(decode(b"\x1b[1;5A").1, 6);
+            assert_eq!(decode(b"\x1b[1;5C").1, 6);
+        }
+
+        #[test]
+        fn editor_word_jumps() {
+            let mut ed = Editor::new();
+            ed.set("peek 0x100 u8");
+            ed.home();
+            ed.word_right();
+            assert_eq!(ed.cursor, 4);
+            ed.word_right();
+            assert_eq!(ed.cursor, 10);
+            ed.word_right();
+            assert_eq!(ed.cursor, 13);
+            ed.word_right();
+            assert_eq!(ed.cursor, 13);
+            ed.word_left();
+            assert_eq!(ed.cursor, 11);
+            ed.word_left();
+            assert_eq!(ed.cursor, 5);
+            ed.word_left();
+            assert_eq!(ed.cursor, 0);
+            ed.word_left();
+            assert_eq!(ed.cursor, 0);
         }
 
         #[test]
@@ -564,6 +644,14 @@ mod unix {
                 bytes: b"\x1b[3~".to_vec(),
             };
             assert_eq!(read_key(&mut src), Some(Key::Delete));
+            let mut src = Fake {
+                bytes: b"\x1b[1;5D".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::WordLeft));
+            let mut src = Fake {
+                bytes: b"\x1b[1;5C".to_vec(),
+            };
+            assert_eq!(read_key(&mut src), Some(Key::WordRight));
             let mut src = Fake {
                 bytes: b"\x08".to_vec(),
             };

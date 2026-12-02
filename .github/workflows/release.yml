@@ -4,12 +4,40 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)release, e.g. v0.2.4-alpha"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Create release (idempotent)
+        shell: bash
+        run: |
+          if [ -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')" ]; then
+            echo "tag $TAG does not exist in $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          # Drop any release already published for this tag so reruns and
+          # racing jobs can never accumulate duplicates.
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq ".[] | select(.tag_name==\"$TAG\") | .id"); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+            --title "$TAG" --generate-notes
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -21,8 +49,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: ramona-x86_64-windows.zip
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -48,6 +80,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" \
-            --generate-notes --title "$GITHUB_REF_NAME" \
-            || gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" \
+            "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber

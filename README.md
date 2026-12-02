@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.2.4-alpha`
+`v0.3.0-alpha`
 
 ## Features
 
@@ -40,9 +40,10 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 - CLI subcommands for scripting (`list`, `peek`, `poke`, `table`) and an
   interactive console (`ramona -C`, iwctl-style `[ramona]#` prompt) with
   full line editing: command history (up/down), cursor movement
-  (left/right/home/end), word delete (ctrl+backspace / ctrl+w), ctrl+C
-  clears the line — every command takes `-h` for usage and `-v` for
-  verbose output; launch flags combine in any order (`-CS`, `-Crc`)
+  (left/right/home/end), word jump (ctrl/alt+left/right), word delete
+  (ctrl+backspace / ctrl+w), ctrl+C clears the line — every command takes
+  `-h` for usage and `-v` for verbose output; launch flags combine in any
+  order (`-CS`, `-Crc`)
 - Interactive offsetmap workflow: `map <file>` loads and persists a map,
   `offsets [filter]` lists its entries, and `peek`/`poke`/`table`/`watch`
   accept `Group::Field` targets; `watch` polls an address until ctrl+C
@@ -146,7 +147,8 @@ Commands: `list`, `attach <pid>`, `detach`, `status`, `peek`, `poke`,
 Every command accepts `-h` (usage) and `-v` (verbose output, including
 verbose errors as the command runs; `table -v` shows the underlying
 error for unreadable addresses). Editing keys: up/down cycle history,
-left/right/home/end move the cursor, backspace deletes a character,
+left/right/home/end move the cursor, ctrl+left / ctrl+right (or
+alt+left / alt+right) jump over whole words, backspace deletes a character,
 ctrl+backspace or ctrl+w deletes a word, ctrl+C or esc clears the line,
 ctrl+D quits.
 
