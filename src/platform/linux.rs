@@ -21,6 +21,7 @@ enum Backend {
 
 pub struct Process {
     pid: u32,
+    read_only: bool,
     backend: Backend,
 }
 
@@ -34,6 +35,7 @@ impl Process {
             Ok(f) => {
                 return Ok(Process {
                     pid,
+                    read_only: false,
                     backend: Backend::Local { mem: f },
                 })
             }
@@ -42,6 +44,7 @@ impl Process {
         match File::open(&path) {
             Ok(f) => Ok(Process {
                 pid,
+                read_only: true,
                 backend: Backend::Local { mem: f },
             }),
             Err(read_err)
@@ -51,6 +54,7 @@ impl Process {
                 match RemoteMem::spawn(pid) {
                     Ok(remote) => Ok(Process {
                         pid,
+                        read_only: false,
                         backend: Backend::Remote(remote),
                     }),
                     Err(elev_err) => Err(format!(
@@ -68,6 +72,11 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// True when the process was opened read-only (writes will fail).
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
@@ -102,6 +111,7 @@ impl Process {
 /// memory over the loopback JSON protocol.
 struct RemoteMem {
     child: RefCell<Child>,
+    agent: RefCell<Option<Child>>,
     stream: RefCell<BufReader<std::net::TcpStream>>,
 }
 
@@ -112,6 +122,11 @@ impl RemoteMem {
             .map_err(|e| format!("cannot locate own binary: {e}"))?
             .to_string_lossy()
             .to_string();
+        let agent = spawn_tty_agent();
+        eprintln!(
+            "ramona: waiting for polkit authorization for pid {pid} \
+             — a dialog or terminal prompt should appear (up to 2 minutes)…"
+        );
         let mut child = Command::new("pkexec")
             .arg("sh")
             .arg("-c")
@@ -122,18 +137,28 @@ impl RemoteMem {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("cannot run pkexec: {e} (is polkit installed?)"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            .map_err(|e| {
+                format!(
+                    "cannot run pkexec: {e} (is polkit installed? an authentication \
+                     agent such as polkit-gnome, polkit-kde-agent or lxpolkit \
+                     must be running in your desktop session)"
+                )
+            })?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             if let Some(status) = child.try_wait().ok().flatten() {
                 return Err(format!(
-                    "polkit authorization ended early (exit status: {status})"
+                    "polkit authorization ended early (exit status: {status}). \
+                     Hint: is a polkit authentication agent running in your \
+                     session? Without one, pkexec has no way to ask for your \
+                     password (ramona also tried pkttyagent as a fallback)."
                 ));
             }
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(stream) => {
                     let remote = RemoteMem {
                         child: RefCell::new(child),
+                        agent: RefCell::new(agent),
                         stream: RefCell::new(BufReader::new(stream)),
                     };
                     remote
@@ -144,7 +169,14 @@ impl RemoteMem {
                 Err(_) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                Err(_) => return Err("timed out waiting for the polkit authorization".to_string()),
+                Err(_) => {
+                    return Err(
+                        "timed out waiting for the polkit authorization (2 minutes). \
+                         Hint: is a polkit authentication agent running in your \
+                         desktop session?"
+                            .to_string(),
+                    )
+                }
             }
         }
     }
@@ -216,7 +248,26 @@ impl Drop for RemoteMem {
         if let Ok(mut child) = self.child.try_borrow_mut() {
             let _ = child.wait();
         }
+        if let Ok(mut agent) = self.agent.try_borrow_mut() {
+            if let Some(mut a) = agent.take() {
+                let _ = a.kill();
+                let _ = a.wait();
+            }
+        }
     }
+}
+
+/// Best-effort fallback agent: pkttyagent registers a text-mode polkit
+/// agent on this process so pkexec can prompt on the terminal when no
+/// desktop authentication agent is running. Failures are ignored.
+fn spawn_tty_agent() -> Option<Child> {
+    Command::new("pkttyagent")
+        .arg("--process")
+        .arg(std::process::id().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
 }
 
 fn free_port() -> Result<u16, String> {
@@ -262,86 +313,82 @@ fn ppid_of(pid: u32) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// When run as root via sudo, the display session still belongs to the
-/// invoking user: X rejects root with "authorization required". Point the
-/// X11/Wayland environment at the invoking user's session so the GUI opens.
+/// Desktop session variables a root shell loses. Without them the GUI
+/// cannot open the user's display ("authorization required, but no
+/// authorization protocol specified").
+const SESSION_VARS: [&str; 6] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// When run as root (sudo/pkexec), recover the desktop user's session
+/// environment: scan /proc for a live process that still owns a display
+/// session and copy the missing variables from its /proc/<pid>/environ.
 pub fn prepare_gui_env() {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let euid = status
-        .lines()
-        .find(|l| l.starts_with("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(2))
-        .and_then(|s| s.parse::<u32>().ok());
-    if euid != Some(0) {
+    if effective_uid() != Some(0) {
         return;
     }
-    let identified = std::env::var("PKEXEC_UID")
-        .or_else(|_| std::env::var("SUDO_USER"))
-        .or_else(|_| std::env::var("DOAS_USER"));
-    let Ok(user) = identified else {
+    let self_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
-    let found = if user.parse::<u32>().is_err() {
-        passwd_entry(&user)
-    } else {
-        passwd_by_uid(user.parse().unwrap_or(0))
-    };
-    let Some((uid, home)) = found else {
-        return;
-    };
-    let runtime = format!("/run/user/{uid}");
-    if std::env::var_os("XAUTHORITY").is_none() {
-        let candidates = [
-            format!("{home}/.Xauthority"),
-            format!("{runtime}/gdm/Xauthority"),
-        ];
-        for candidate in &candidates {
-            if std::path::Path::new(candidate).exists() {
-                std::env::set_var("XAUTHORITY", candidate);
-                break;
-            }
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
         }
-        if std::env::var_os("XAUTHORITY").is_none() {
-            if let Ok(entries) = std::fs::read_dir(&runtime) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with(".mutter-Xwaylandauth") {
-                        std::env::set_var("XAUTHORITY", entry.path());
-                        break;
-                    }
+        let Some(vars) = read_environ(pid) else {
+            continue;
+        };
+        let has = |k: &str| vars.iter().any(|(key, _)| key == k);
+        if !(has("XDG_RUNTIME_DIR") && (has("WAYLAND_DISPLAY") || has("DISPLAY"))) {
+            continue;
+        }
+        for key in SESSION_VARS {
+            if std::env::var_os(key).is_none() {
+                if let Some((_, value)) = vars.iter().find(|(k, _)| k == key) {
+                    std::env::set_var(key, value);
                 }
             }
         }
-    }
-    if std::env::var_os("XDG_RUNTIME_DIR").is_none() && std::path::Path::new(&runtime).is_dir() {
-        std::env::set_var("XDG_RUNTIME_DIR", runtime);
+        return;
     }
 }
 
-fn passwd_by_uid(uid: u32) -> Option<(u32, String)> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in passwd.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        if fields.len() >= 6 && fields[2].parse::<u32>().ok() == Some(uid) {
-            return Some((uid, fields[5].to_string()));
-        }
-    }
-    None
+/// Real uid from /proc/self/status, used to detect running under sudo.
+fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
 }
 
-/// `(uid, home)` for a user name from /etc/passwd.
-fn passwd_entry(name: &str) -> Option<(u32, String)> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in passwd.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        if fields.len() >= 6 && fields[0] == name {
-            return fields[2]
-                .parse()
-                .ok()
-                .map(|uid| (uid, fields[5].to_string()));
+/// Environment pairs from /proc/<pid>/environ.
+fn read_environ(pid: u32) -> Option<Vec<(String, String)>> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut vars = Vec::new();
+    for chunk in raw.split(|b| *b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(chunk);
+        if let Some((key, value)) = text.split_once('=') {
+            vars.push((key.to_string(), value.to_string()));
         }
     }
-    None
+    Some(vars)
 }
 
 pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {

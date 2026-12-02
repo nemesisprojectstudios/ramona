@@ -19,7 +19,8 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.2.2-alpha`.
+  - Current line starts at `0.2.3-alpha`. Keep `CHANGELOG.md` in sync
+    with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
   - Pre-release tag (`-alpha`) stays until the project is release-stable.
@@ -42,7 +43,15 @@ src/
                       `-D`/`--daemon` [--port N] runs the daemon;
                       `-C`/`--cli` runs the interactive `[ramona]#` console;
                       `list` / `peek` / `poke` / `table` exercise the backend
-                      via CLI (CliState::exec drives interactive commands)
+                      via CLI (CliState::exec drives interactive commands).
+                      Short flags cluster in any order: -C -D -S -r -c -V -h
+                      (long: --cli --daemon --safe-mode --show-rootowned
+                      --hide-child --version --help); -S/-r/-c write the
+                      matching persisted Settings values. Every interactive
+                      command parses trailing -h/--help (usage line) and
+                      -v/--verbose (verbose errors/output); watch catches
+                      SIGINT so ctrl+C stops polling without killing the
+                      session
   lib.rs              library root
   app.rs              egui application: tabs (Processes / Memory / Offsetmaps),
                       uniform-sized controls, live table, value editing
@@ -54,6 +63,11 @@ src/
   value.rs            scalar value types: parse, format, sizes (ValType),
                       address parsing (decimal / 0x hex)
   json.rs             minimal JSON parser + serializer (no serde)
+  lineedit.rs         interactive line editor: raw-mode terminal input on
+                      unix (termios/poll via hand-rolled extern "C", no
+                      libc crate), history, cursor movement, word delete;
+                      decode() is the pure, tested key decoder; falls back
+                      to plain read_line when stdin is not a tty
   offsetmap.rs        offsetmap parsing (auto-detect: json / hex-string json /
                       txt / hpp / cs; FFlagOffsets root key; types.json merge
                       via apply_types_json), ramona store schema, persistence
@@ -70,13 +84,27 @@ src/
                       (polkit agent dialog), attaches over the loopback JSON
                       protocol and proxies peek/poke via size-mapped scalar
                       types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts the helper
-                      down; prepare_gui_env() repoints XAUTHORITY (home,
-                      gdm, mutter candidates) and XDG_RUNTIME_DIR at the
-                      SUDO_USER/DOAS_USER/PKEXEC_UID session when root
+                      down. RemoteMem::spawn registers a pkttyagent fallback
+                      agent (best effort), prints a "waiting for polkit
+                      authorization" notice on stderr, and fails after a
+                      2 minute deadline with an agent hint; Process::open
+                      must never block the GUI thread (app.rs runs it on a
+                      worker thread). read_only() reports an open without
+                      write access (GUI/CLI show a read-only badge).
+                      prepare_gui_env() rebuilds the desktop session
+                      environment for root (sudo/pkexec) by scanning /proc
+                      for a live process owning a display session and
+                      copying DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR,
+                      XAUTHORITY, XDG_SESSION_TYPE and
+                      DBUS_SESSION_BUS_ADDRESS from its environ — this is
+                      what makes `sudo ramona` open the user's display
     windows.rs        kernel32 FFI backend (hand-rolled extern "system");
                       privileged = pid <= 4 or SYSTEM_PROCESSES name blocklist
 tests/
   self_test.rs        value roundtrips + self-process read/write tests
+  daemon_bin.rs       end-to-end: boots the real --daemon binary, waits for
+                      the "listening on" stderr line, exercises ping /
+                      unknown-command / shutdown over loopback TCP
 examples/
   ramona_client.py    stdlib-only Python daemon client (context manager,
                       spawn -> retry-connect -> JSON lines -> shutdown); the
@@ -91,7 +119,9 @@ packaging/
                       (clippy+test) in parallel, Swatinem/rust-cache, debug
                       only — release builds live in release.yml
   release.yml         on v* tags: builds --release both targets with
-                      rust-cache, attaches binaries to the Release
+                      rust-cache, generates a sha256 checksum per asset
+                      (sha256sum, also on Windows via git-bash), attaches
+                      binaries + checksums to the Release
 ```
 
 ## Offsetmap formats
@@ -131,7 +161,9 @@ object per line with a `"cmd"` field, one response object per line with an
 base + offset with the entry's type; `addr` is a raw address (u64 unless
 `type` is given). State is per-daemon (one attached process, one active map);
 connections are handled sequentially. Keep the daemon GUI-independent: it
-may use platform + value + offsetmap + json only.
+may use platform + value + offsetmap + json only. Full spec:
+docs/daemon-protocol.md. An end-to-end test (tests/daemon_bin.rs) boots the
+binary and exercises the protocol; keep it green.
 
 The persisted store format is ramona's own JSON schema
 (`name`, `meta`, `entries[{group, field, offset, type}]`), written under
@@ -154,6 +186,10 @@ The persisted store format is ramona's own JSON schema
   constants and `ui.add_sized`; do not introduce free-form button sizing.
 - The GUI never touches OS APIs; it goes through `platform::Process` and
   `value::ValType` only.
+- Attaching runs on a worker thread (`App::attach` + `App::poll_attach` in
+  `App::logic`): `Process::open` may block for up to two minutes inside
+  polkit, and the GUI must stay responsive while it does. Never call
+  `Process::open` directly from UI code.
 - Memory polling happens on the UI thread via `App::logic` +
   `request_repaint_after`; entry reads are individually fault-tolerant
   (unreadable regions show "unreadable", they never panic).

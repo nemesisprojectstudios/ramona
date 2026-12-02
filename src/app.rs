@@ -93,12 +93,21 @@ struct Entry {
     edit: String,
 }
 
+/// An attach running on a background thread so the GUI (and a possible
+/// polkit password prompt) cannot freeze the window.
+struct PendingAttach {
+    pid: u32,
+    started: Instant,
+    rx: std::sync::mpsc::Receiver<Result<Process, String>>,
+}
+
 struct App {
     tab: Tab,
     procs: Vec<ProcessInfo>,
     filter: String,
     pid_input: String,
     process: Option<Process>,
+    pending: Option<PendingAttach>,
     attached_name: String,
     entries: Vec<Entry>,
     manual_input: String,
@@ -159,25 +168,77 @@ impl App {
         }
     }
 
+    /// Starts the attach on a worker thread; `poll_attach` picks up the
+    /// result so pkexec/polkit can block without freezing the GUI.
     fn attach(&mut self, pid: u32) {
-        match Process::open(pid) {
-            Ok(p) => {
+        if self.pending.is_some() {
+            self.set_status("already attaching — please wait for polkit");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Process::open(pid));
+        });
+        self.pending = Some(PendingAttach {
+            pid,
+            started: Instant::now(),
+            rx,
+        });
+        self.set_status(format!(
+            "attaching to pid {pid} — waiting for polkit authorization…"
+        ));
+    }
+
+    fn poll_attach(&mut self) {
+        let Some(pending) = &self.pending else {
+            return;
+        };
+        match pending.rx.try_recv() {
+            Ok(Ok(process)) => {
+                let pid = pending.pid;
                 let name = self
                     .procs
                     .iter()
                     .find(|p| p.pid == pid)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| pid.to_string());
-                self.set_status(format!("attached to pid {pid} ({name})"));
+                let ro = process.read_only();
+                self.pending = None;
                 self.attached_name = name;
-                self.process = Some(p);
+                self.process = Some(process);
+                self.tab = Tab::Memory;
+                self.set_status(format!(
+                    "attached to pid {pid} ({}){}",
+                    self.attached_name,
+                    if ro { " [read-only]" } else { "" }
+                ));
             }
-            Err(e) => self.set_status(format!("error: {e}")),
+            Ok(Err(e)) => {
+                let pid = pending.pid;
+                self.pending = None;
+                self.set_status(format!("error attaching to pid {pid}: {e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let secs = pending.started.elapsed().as_secs();
+                if secs >= 10 {
+                    self.set_status(format!(
+                        "attaching to pid {} — still waiting for polkit \
+                         authorization ({secs}s)…",
+                        pending.pid
+                    ));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let pid = pending.pid;
+                self.pending = None;
+                self.set_status(format!("attach to pid {pid} failed (worker lost)"));
+            }
         }
     }
 
     fn detach(&mut self) {
         self.process = None;
+        self.pending = None;
         self.attached_name.clear();
         self.set_status("detached");
     }
@@ -302,6 +363,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_attach();
         if self.auto_refresh
             && self.process.is_some()
             && self.last_poll.elapsed().as_secs_f32() >= self.interval
@@ -309,7 +371,9 @@ impl App {
             self.refresh_values();
             self.last_poll = Instant::now();
         }
-        let wait = if self.auto_refresh {
+        let wait = if self.pending.is_some() {
+            0.2
+        } else if self.auto_refresh {
             self.interval.max(0.05)
         } else {
             1.0
@@ -427,6 +491,9 @@ impl App {
                 self.process.as_ref().map(|p| p.pid()).unwrap_or(0),
                 self.attached_name
             ));
+            if self.process.as_ref().is_some_and(|p| p.read_only()) {
+                ui.weak("[read-only]");
+            }
             if Self::button(ui, "Detach").clicked() {
                 self.detach();
             }
@@ -651,6 +718,7 @@ fn empty_state() -> App {
         filter: String::new(),
         pid_input: String::new(),
         process: None,
+        pending: None,
         attached_name: String::new(),
         entries: Vec::new(),
         manual_input: String::new(),
@@ -672,7 +740,7 @@ fn empty_state() -> App {
 /// exclusions. With `exclude_children`, any process whose parent is in the
 /// listed set is hidden — only parentless processes (orphans / top of tree)
 /// remain.
-fn visible_processes(
+pub fn visible_processes(
     procs: &[ProcessInfo],
     filter: &str,
     exclude_privileged: bool,

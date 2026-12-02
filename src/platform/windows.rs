@@ -86,6 +86,11 @@ impl Process {
         self.pid
     }
 
+    /// True when the process was opened read-only (writes will fail).
+    pub fn read_only(&self) -> bool {
+        false
+    }
+
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         let mut got = 0usize;
         let ok = unsafe {

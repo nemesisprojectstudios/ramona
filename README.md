@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.2.2-alpha`
+`v0.2.3-alpha`
 
 ## Features
 
@@ -32,9 +32,20 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
   drive — attach, load offsetmaps, peek/poke by name, shut down on exit
 - **polkit elevation on Linux**: run as your normal user; when a process
   needs ptrace rights, ramona asks your polkit agent once and serves memory
-  access through a short-lived elevated helper — no `sudo` required
+  access through a short-lived elevated helper — no `sudo` required. The
+  elevation prompt never freezes the GUI (it runs on a worker thread) and
+  a `pkttyagent` fallback prompts on the terminal when no desktop agent is
+  running; running under `sudo` works too — ramona rebuilds the desktop
+  session environment so the GUI opens on the user's display
 - CLI subcommands for scripting (`list`, `peek`, `poke`, `table`) and an
-  interactive console (`ramona -C`, iwctl-style `[ramona]#` prompt)
+  interactive console (`ramona -C`, iwctl-style `[ramona]#` prompt) with
+  full line editing: command history (up/down), cursor movement
+  (left/right/home/end), word delete (ctrl+backspace / ctrl+w), ctrl+C
+  clears the line — every command takes `-h` for usage and `-v` for
+  verbose output; launch flags combine in any order (`-CS`, `-Crc`)
+- Interactive offsetmap workflow: `map <file>` loads and persists a map,
+  `offsets [filter]` lists its entries, and `peek`/`poke`/`table`/`watch`
+  accept `Group::Field` targets; `watch` polls an address until ctrl+C
 - Minimal dependencies: egui/eframe is the only crate; platform layer and
   JSON parser are hand-rolled
 - x86_64 Windows and x86_64 GNU/Linux
@@ -96,25 +107,41 @@ ramona peek <pid> 0x7ffc00 f32             # read a value
 ramona poke <pid> 0x7ffc00 u32 99          # write a value
 ramona table <pid> 0x7ffc00 f32 8 4        # live table: 8 rows, stride 4
 ramona -C                                  # interactive mode
+ramona -CS                                 # interactive + safe mode lock
 ```
 
 `table` prints `count` rows of live values starting at `addr` (default
 stride = the type's size) with the raw little-endian bytes — the CLI twin
 of the GUI's editable memory table; edit any row with `poke`.
 
-Interactive mode shows an iwctl-style prompt:
+Launch options combine in any order: `-C` interactive, `-D` daemon,
+`-S` safe mode, `-r` show root-owned, `-c` hide children, `-V` version,
+`-h` help (long forms: `--safe-mode`, `--show-rootowned`, `--hide-child`;
+the three toggle the same persisted settings as the GUI).
+
+Interactive mode shows an iwctl-style prompt with command history and line
+editing:
 
 ```
 [ramona]# attach 1234
-[ramona]# table 0x7ffc00000000 u64 4
-[ramona]# poke 0x7ffc00000100 f32 12.5
+[ramona]# map offsets.json                # load + persist an offsetmap
+[ramona]# offsets health                  # list matching entries
+[ramona]# peek Humanoid::Health -v        # by Group::Field, verbose
+[ramona]# table Humanoid::Position 8 -v
+[ramona]# poke Humanoid::Health 100
+[ramona]# watch Humanoid::Health 0.5      # poll until ctrl+C
 [ramona]# detach
 [ramona]# quit
 ```
 
-Commands: `list`, `attach <pid>`, `detach`, `status`, `peek <addr> <type>`,
-`poke <addr> <type> <value>`, `table <addr> <type> <count> [stride]`,
-`help`, `quit`.
+Commands: `list`, `attach <pid>`, `detach`, `status`, `peek`, `poke`,
+`table`, `map`, `offsets`, `watch`, `verbose`, `help [command]`, `quit`.
+Every command accepts `-h` (usage) and `-v` (verbose output, including
+verbose errors as the command runs; `table -v` shows the underlying
+error for unreadable addresses). Editing keys: up/down cycle history,
+left/right/home/end move the cursor, backspace deletes a character,
+ctrl+backspace or ctrl+w deletes a word, ctrl+C or esc clears the line,
+ctrl+D quits.
 
 ## Elevation (Linux, polkit)
 
@@ -126,6 +153,13 @@ reads and writes are served through that helper; ramona itself never gains
 root, so the display/session problems of running GUIs under `sudo`
 disappear. The helper is shut down when you detach or exit.
 
+Elevation prompts never block the interface: the GUI performs the attach
+on a worker thread (the status bar shows the wait), and if no desktop
+authentication agent is running, ramona registers a `pkttyagent`
+fallback so the prompt appears on the terminal instead. The wait is
+capped at 2 minutes with an actionable error if the agent never answers
+("is a polkit authentication agent running in your session?").
+
 Authorization behavior: polkit's `auth_admin_keep` caches the grant per
 session, so repeated attaches usually do not re-prompt. For fully
 password-free elevation, install the optional rule from `packaging/`:
@@ -134,9 +168,13 @@ password-free elevation, install the optional rule from `packaging/`:
 sudo cp packaging/49-ramona.rules /etc/polkit-1/rules.d/   # wheel/sudo users: no prompt
 ```
 
-Running under `sudo` still works (ramona repoints `XAUTHORITY`/
-`XDG_RUNTIME_DIR` at the invoking user's session), but polkit elevation is
-the recommended path.
+Running under `sudo` still works: ramona rebuilds the invoking user's
+desktop session environment (`DISPLAY`, `WAYLAND_DISPLAY`,
+`XDG_RUNTIME_DIR`, `XAUTHORITY`, `XDG_SESSION_TYPE`,
+`DBUS_SESSION_BUS_ADDRESS`) by scanning `/proc` for a live process that
+owns a display session, so the GUI opens on the user's screen instead of
+failing with "Failed to open connection to X server". polkit elevation
+remains the recommended path.
 
 ## Usage (daemon)
 
@@ -370,7 +408,9 @@ if __name__ == "__main__":
 
 See [AGENTS.md](AGENTS.md) for project rules (minimal dependencies, direct
 commits to `main`, versioning policy), architecture notes, and the release
-checklist.
+checklist. Version history lives in [CHANGELOG.md](CHANGELOG.md); the
+JSON-lines daemon protocol is specified in
+[docs/daemon-protocol.md](docs/daemon-protocol.md).
 
 ## License
 

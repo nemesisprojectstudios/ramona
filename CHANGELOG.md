@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
+for fixes and small corrections, minor (Y) bumps for new feature batches.
+The `-alpha` tag stays until the project is release-stable.
+
+## v0.2.3-alpha (unreleased)
+
+### Fixed
+
+- **Sudo GUI (Linux):** running `sudo ramona` no longer fails with
+  `Failed to open connection to X server`. ramona now rebuilds the desktop
+  session environment (`DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
+  `XAUTHORITY`, `XDG_SESSION_TYPE`, `DBUS_SESSION_BUS_ADDRESS`) by scanning
+  `/proc` for a live process that owns a display session, mirroring the
+  approach proven in the memrust project.
+- **Polkit freeze (Linux):** an unprivileged attach to an
+  elevation-gated process no longer freezes the program:
+  - the GUI runs `Process::open` on a worker thread, so a polkit prompt
+    blocks the attach, not the window (status bar shows the wait)
+  - ramona registers a `pkttyagent` text-mode fallback agent, so `pkexec`
+    can prompt even without a desktop authentication agent
+  - the polkit wait is capped at 2 minutes with an actionable hint
+    ("is a polkit authentication agent running?") on failure
+- `table` with `-v` (interactive mode) now prints the underlying OS error
+  for unreadable addresses instead of a bare `-`, so "unreadable" rows can
+  be diagnosed.
+
+### Added
+
+- **Line editing in interactive mode** (`ramona -C`): raw-mode terminal
+  input with command history (up/down), cursor movement (left/right/
+  home/end), character delete, word delete (ctrl+backspace / ctrl+w /
+  alt+backspace), ctrl+C and esc clear the line, ctrl+D quits, UTF-8 input.
+- **Per-command `-h` / `--help` and `-v` / `--verbose`** in interactive
+  mode: every command has a usage line, and `-v` enables verbose output
+  (verbose errors, `[root-owned]`/ppid markers in `list`, raw bytes in
+  `peek`, per-row read errors in `table`). A session-wide `verbose` toggle
+  exists as well.
+- **Clustered short flags** on launch, any order: `-C` (interactive),
+  `-D` (daemon), `-S` (safe mode), `-r` (show root-owned), `-c` (hide
+  children), `-V` (version), `-h` (help) — e.g. `-CS`, `-Crc`, `-CD`.
+  Long forms `--safe-mode`, `--show-rootowned`, `--hide-child` map to the
+  same persisted Settings toggles as the GUI.
+- **Interactive `map` command**: load an offsetmap file (any supported
+  format) inside interactive mode and target entries by `Group::Field` in
+  `peek`, `poke`, `table`, and `watch`.
+- **Interactive `offsets [filter]` command**: list loaded offsetmap
+  entries (name, offset, type).
+- **Interactive `watch` command**: poll an address or `Group::Field`
+  target at a configurable interval (0.1-60 s, default 1 s) until ctrl+C
+  (SIGINT is caught so the session survives).
+- **Read-only badge**: both GUI and interactive mode show when a process
+  was opened without write access.
+- **Daemon end-to-end test** (`tests/daemon_bin.rs`): boots the real
+  binary in daemon mode and exercises ping / unknown-command / shutdown
+  over loopback TCP.
+- **Release checksums**: releases now attach a `.sha256` per asset.
+- `CHANGELOG.md` and `docs/daemon-protocol.md`.
+
+## v0.2.2-alpha
+
+- **polkit elevation on Linux**: run unprivileged; on ptrace permission
+  denial ramona spawns a root helper of itself in daemon mode via `pkexec`
+  and serves reads/writes through the loopback JSON protocol.
+- `table` CLI subcommand and `table` support in interactive mode.
+- Interactive CLI mode (`ramona -C`, iwctl-style `[ramona]#` prompt) with
+  `list`/`attach`/`detach`/`status`/`peek`/`poke`/`table`.
+
+## v0.2.1-alpha
+
+- sudo GUI fix (first pass: XAUTHORITY/XDG_RUNTIME_DIR recovery from
+  SUDO_USER/DOAS_USER/PKEXEC_UID).
+- Process list reflows into multiple columns on wide windows.
+- Settings tab: exclude root-owned/system processes, exclude child
+  processes, safe mode locking both ON; persisted between sessions.
+
+## v0.2.0-alpha
+
+- Daemon mode (`ramona -D`, loopback JSON-lines protocol) for using ramona
+  as a layer between other local software and the target process.
+- Full offsets.imtheo.lol endpoint family support: offsets*/fflags* as
+  `.json`, `hex.json`, `.txt`, `.hpp`, `.cs`, plus `types.json` type
+  merge; `struct.hpp` documented.
+- Python client example (`examples/ramona_client.py`) embedded in the
+  README under "Example implementations".
+
+## v0.1.0-alpha
+
+- Initial feature set: `/proc`-based Linux backend, Windows kernel32 FFI
+  backend, CLI (`list`/`peek`/`poke`), scalar value types, tests, CI,
+  docs, GitHub Actions release pipeline (v* tags).
+- egui GUI with tabs, uniform control sizing, live memory table with
+  editing, offsetmap loading and persistence.

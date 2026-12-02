@@ -1,23 +1,67 @@
+use ramona::lineedit;
+use ramona::offsetmap::{self, OffsetMap};
 use ramona::platform;
+use ramona::settings::Settings;
 use ramona::value::{self, ValType};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut daemon = false;
+    let mut cli = false;
     let mut port = ramona::daemon::DEFAULT_PORT;
-    let mut rest: Vec<&str> = Vec::new();
+    let mut flags = CliFlags::default();
+    let mut help = false;
+    let mut version = false;
+    let mut rest: Vec<String> = Vec::new();
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
-        match arg {
-            "-D" | "--daemon" => daemon = true,
-            "--port" => {
-                port = it
-                    .next()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or_else(|| die("--port needs a number".to_string()));
-            }
-            _ => rest.push(arg),
+        if arg == "--" {
+            rest.extend(it.by_ref().map(String::from));
+            break;
         }
+        if let Some(long) = arg.strip_prefix("--") {
+            match long {
+                "daemon" => daemon = true,
+                "port" => {
+                    port = it
+                        .next()
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or_else(|| die("--port needs a number".to_string()));
+                }
+                "cli" => cli = true,
+                "safe-mode" => flags.safe = true,
+                "show-rootowned" => flags.show_root = true,
+                "hide-child" => flags.hide_child = true,
+                "help" => help = true,
+                "version" => version = true,
+                _ => die(format!("unknown option: {arg} (see ramona -h)")),
+            }
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'D' => daemon = true,
+                    'C' => cli = true,
+                    'S' => flags.safe = true,
+                    'r' => flags.show_root = true,
+                    'c' => flags.hide_child = true,
+                    'h' => help = true,
+                    'V' => version = true,
+                    _ => die(format!("unknown option: -{ch} (see ramona -h)")),
+                }
+            }
+        } else {
+            rest.push(arg.to_string());
+        }
+    }
+    if version {
+        println!("ramona v{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if help {
+        usage();
+    }
+    if flags.any() {
+        apply_flags(&flags);
     }
     if daemon {
         if let Err(e) = ramona::daemon::run(port) {
@@ -25,7 +69,11 @@ fn main() {
         }
         return;
     }
-    match rest.first().copied() {
+    if cli {
+        cmd_cli();
+        return;
+    }
+    match rest.first().map(String::as_str) {
         None | Some("gui") => {
             ramona::platform::prepare_gui_env();
             if let Err(e) = ramona::app::run() {
@@ -37,9 +85,39 @@ fn main() {
         Some("peek") => cmd_peek(&rest[1..]),
         Some("poke") => cmd_poke(&rest[1..]),
         Some("table") => cmd_table(&rest[1..]),
-        Some("-C") | Some("--cli") => cmd_cli(),
-        Some("cli") => cmd_cli(),
+        Some("-C") | Some("--cli") | Some("cli") => cmd_cli(),
         _ => usage(),
+    }
+}
+
+#[derive(Default)]
+struct CliFlags {
+    safe: bool,
+    show_root: bool,
+    hide_child: bool,
+}
+
+impl CliFlags {
+    fn any(&self) -> bool {
+        self.safe || self.show_root || self.hide_child
+    }
+}
+
+/// Applies -S / -r / -c to the persisted settings, exactly like the
+/// matching toggles in the GUI Settings tab.
+fn apply_flags(flags: &CliFlags) {
+    let mut settings = Settings::load();
+    if flags.safe {
+        settings.safe_mode = true;
+    }
+    if flags.show_root {
+        settings.exclude_privileged = false;
+    }
+    if flags.hide_child {
+        settings.exclude_children = true;
+    }
+    if let Err(e) = settings.save() {
+        eprintln!("warning: settings not saved: {e}");
     }
 }
 
@@ -59,13 +137,25 @@ Usage:
   ramona poke <pid> <addr> <type> <value>
   ramona table <pid> <addr> <type> <count> [stride]
                     live table of values at <count> addresses, like the GUI
-  ramona -C|--cli   interactive mode (list/attach/peek/poke/table/detach)
+  ramona -C|--cli [flags]
+                    interactive mode (list/attach/peek/poke/table/map/watch)
+
+Options:
+  -C, --cli            interactive mode
+  -D, --daemon         daemon mode (--port N)
+  -S, --safe-mode      enable safe mode (locks process filters ON, saved)
+  -r, --show-rootowned show root-owned/system processes (saved)
+  -c, --hide-child     hide child processes (saved)
+  -V, --version        print the version
+  -h, --help           this help
+Short flags combine in any order, e.g. -CS, -Crc, -CD.
 
 Types: {}
 Addresses accept decimal or 0x-prefixed hexadecimal.
 Offsetmaps come from the offsets.imtheo.lol endpoint family (json, hex.json,
 txt, hpp, cs; plus types.json type annotations) and are auto-detected when
-loaded. The GUI persists every map you give it between sessions.",
+loaded. The GUI and interactive mode persist every map you give it between
+sessions.",
         env!("CARGO_PKG_VERSION"),
         ramona::daemon::DEFAULT_PORT,
         ValType::ALL
@@ -100,20 +190,28 @@ fn cmd_list() {
     }
 }
 
-fn cmd_peek(args: &[&str]) {
+fn cmd_peek(args: &[String]) {
     if args.len() != 3 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let addr = parse_addr(args[1]).unwrap_or_else(|e| die(e));
-    let t = parse_type(args[2]).unwrap_or_else(|e| die(e));
+    let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
+    let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
-    peek_print(&proc, addr, t).unwrap_or_else(|e| die(e));
+    peek_print(&proc, addr, t, false).unwrap_or_else(|e| die(e));
 }
 
-fn peek_print(proc: &platform::Process, addr: u64, t: ValType) -> Result<(), String> {
+fn peek_print(
+    proc: &platform::Process,
+    addr: u64,
+    t: ValType,
+    verbose: bool,
+) -> Result<(), String> {
     let mut buf = vec![0u8; t.size()];
     proc.read(addr, &mut buf)?;
+    if verbose {
+        println!("address {addr:#x} type {} ({} bytes)", t.name(), t.size());
+    }
     let text = value::format(t, &buf);
     println!("{text}");
     let hex: Vec<String> = buf.iter().map(|b| format!("{b:02x}")).collect();
@@ -121,27 +219,28 @@ fn peek_print(proc: &platform::Process, addr: u64, t: ValType) -> Result<(), Str
     Ok(())
 }
 
-fn cmd_poke(args: &[&str]) {
+fn cmd_poke(args: &[String]) {
     if args.len() != 4 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let addr = parse_addr(args[1]).unwrap_or_else(|e| die(e));
-    let t = parse_type(args[2]).unwrap_or_else(|e| die(e));
-    let bytes = value::parse(t, args[3]).unwrap_or_else(|e| die(e));
+    let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
+    let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
+    let bytes = value::parse(t, &args[3]).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
     proc.write(addr, &bytes[..t.size()])
         .unwrap_or_else(|e| die(e));
     println!("wrote {} {} to {addr:#x}", args[3], t.name());
 }
 
-fn cmd_table(args: &[&str]) {
+fn cmd_table(args: &[String]) {
     if args.len() != 4 && args.len() != 5 {
         usage();
     }
-    let parsed = parse_table_args(args).unwrap_or_else(|e| die(e));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let parsed = parse_table_args(&refs).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(parsed.pid).unwrap_or_else(|e| die(e));
-    print_table(&proc, &parsed).unwrap_or_else(|e| die(e));
+    print_table(&proc, &parsed, false).unwrap_or_else(|e| die(e));
 }
 
 struct TableArgs {
@@ -163,13 +262,13 @@ fn parse_table_args(args: &[&str]) -> Result<TableArgs, String> {
             .parse()
             .map_err(|_| format!("invalid count: {}", args[3]))?,
         stride: match args.get(4) {
-            Some(s) => parse_addr(s)?,
-            None => parse_type(args[2])?.size() as u64,
+            Some(s) if !s.is_empty() => parse_addr(s)?,
+            _ => parse_type(args[2])?.size() as u64,
         },
     })
 }
 
-fn print_table(proc: &platform::Process, args: &TableArgs) -> Result<(), String> {
+fn print_table(proc: &platform::Process, args: &TableArgs, verbose: bool) -> Result<(), String> {
     println!(
         "{:>14}  {:>4}  {:>20}  RAW (LE)",
         "ADDRESS", "TYPE", "VALUE"
@@ -187,7 +286,13 @@ fn print_table(proc: &platform::Process, args: &TableArgs) -> Result<(), String>
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
-            Err(_) => ("unreadable".to_string(), "-".to_string()),
+            Err(e) => {
+                if verbose {
+                    ("ERROR".to_string(), e)
+                } else {
+                    ("unreadable".to_string(), "-".to_string())
+                }
+            }
         };
         println!(
             "{:>14}  {:>4}  {:>20}  {}",
@@ -197,31 +302,33 @@ fn print_table(proc: &platform::Process, args: &TableArgs) -> Result<(), String>
             raw
         );
     }
-    println!(
-        "edit with: ramona poke <pid> <addr> {} <value>",
-        args.t.name()
-    );
+    if !verbose {
+        println!(
+            "edit with: ramona poke <pid> <addr> {} <value>",
+            args.t.name()
+        );
+    }
     Ok(())
 }
 
-/// Interactive mode (`ramona -C`): an iwctl-style prompt over stdin.
+/// Interactive mode (`ramona -C`): an iwctl-style prompt over stdin with
+/// line editing, command history, and per-command -h / -v flags.
 fn cmd_cli() {
     println!(
         "ramona v{} interactive mode — type 'help' for commands, 'quit' to exit",
         env!("CARGO_PKG_VERSION")
     );
-    let mut state = CliState { proc: None };
-    let stdin = std::io::stdin();
+    let mut state = CliState {
+        proc: None,
+        map: None,
+        settings: Settings::load(),
+        verbose: false,
+    };
+    let mut history: Vec<String> = Vec::new();
     loop {
-        print!("[ramona]# ");
-        if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+        let Some(line) = lineedit::read_line("[ramona]# ", &mut history) else {
             return;
-        }
-        let mut line = String::new();
-        match stdin.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
+        };
         if !state.exec(line.trim()) {
             return;
         }
@@ -230,6 +337,34 @@ fn cmd_cli() {
 
 struct CliState {
     proc: Option<platform::Process>,
+    map: Option<OffsetMap>,
+    settings: Settings,
+    verbose: bool,
+}
+
+/// Splits trailing -h/--help and -v/--verbose flags from positional args.
+fn split_flags<'a>(args: &[&'a str]) -> (Vec<&'a str>, bool, bool) {
+    let mut pos = Vec::new();
+    let mut help = false;
+    let mut verbose = false;
+    for arg in args {
+        if *arg == "--help" {
+            help = true;
+        } else if *arg == "--verbose" {
+            verbose = true;
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'h' => help = true,
+                    'v' => verbose = true,
+                    _ => pos.push(*arg),
+                }
+            }
+        } else {
+            pos.push(arg);
+        }
+    }
+    (pos, help, verbose)
 }
 
 impl CliState {
@@ -239,120 +374,443 @@ impl CliState {
         let Some(cmd) = parts.first().copied() else {
             return true;
         };
-        let args = &parts[1..];
+        let (args, help_flag, verbose_flag) = split_flags(&parts[1..]);
+        let verbose = self.verbose || verbose_flag;
+        if cmd == "help" {
+            match args.first() {
+                Some(c) => match cmd_usage(c) {
+                    Some(u) => println!("{u}"),
+                    None => println!("unknown command: {c}"),
+                },
+                None => cli_help(),
+            }
+            return true;
+        }
+        if help_flag {
+            match cmd_usage(cmd) {
+                Some(u) => println!("{u}"),
+                None => println!("unknown command: {cmd} (type 'help')"),
+            }
+            return true;
+        }
         match cmd {
             "quit" | "exit" => return false,
-            "help" | "?" => cli_help(),
-            "status" => match &self.proc {
-                Some(p) => println!("attached to pid {}", p.pid()),
-                None => println!("not attached"),
-            },
+            "?" => cli_help(),
+            "status" => {
+                match &self.proc {
+                    Some(p) => {
+                        println!(
+                            "attached to pid {}{}",
+                            p.pid(),
+                            if p.read_only() { " (read-only)" } else { "" }
+                        )
+                    }
+                    None => println!("not attached"),
+                }
+                match &self.map {
+                    Some(m) => {
+                        println!("offsetmap \"{}\" ({} entries)", m.name, m.entries.len())
+                    }
+                    None => println!("no offsetmap loaded"),
+                }
+                if verbose {
+                    println!(
+                        "verbose: exclude_privileged={} exclude_children={} safe_mode={}",
+                        self.settings.exclude_privileged,
+                        self.settings.exclude_children,
+                        self.settings.safe_mode
+                    );
+                }
+            }
+            "verbose" => {
+                self.verbose = !self.verbose;
+                println!("verbose {}", if self.verbose { "on" } else { "off" });
+            }
             "list" => match platform::list_processes() {
                 Ok(procs) => {
+                    let visible = ramona::app::visible_processes(
+                        &procs,
+                        "",
+                        self.settings.effective_exclude_privileged(),
+                        self.settings.effective_exclude_children(),
+                    );
                     println!("{:>7}  NAME", "PID");
-                    for p in procs {
-                        println!("{:>7}  {}", p.pid, p.name);
+                    for p in &visible {
+                        if verbose {
+                            println!(
+                                "{:>7}  {:<24} ppid {}{}",
+                                p.pid,
+                                p.name,
+                                p.ppid,
+                                if p.privileged { "  [root-owned]" } else { "" }
+                            );
+                        } else {
+                            println!("{:>7}  {}", p.pid, p.name);
+                        }
+                    }
+                    let hidden = procs.len() - visible.len();
+                    if hidden > 0 {
+                        println!(
+                            "({hidden} hidden by settings — see 'help list' or the Settings tab)"
+                        );
                     }
                 }
                 Err(e) => println!("error: {e}"),
             },
-            "attach" => {
-                if args.len() != 1 {
-                    println!("usage: attach <pid>");
-                } else {
-                    match args[0].parse::<u32>() {
-                        Ok(pid) => match platform::Process::open(pid) {
-                            Ok(p) => {
-                                println!("attached to pid {pid}");
-                                self.proc = Some(p);
+            "attach" => match args.as_slice() {
+                [pid] => match pid.parse::<u32>() {
+                    Ok(pid) => match platform::Process::open(pid) {
+                        Ok(p) => {
+                            let ro = p.read_only();
+                            println!(
+                                "attached to pid {pid}{}",
+                                if ro { " (read-only)" } else { "" }
+                            );
+                            if verbose && ro {
+                                println!(
+                                    "verbose: opened the process memory without write access; \
+                                     poke will fail"
+                                );
                             }
-                            Err(e) => println!("error: {e}"),
-                        },
-                        Err(_) => println!("error: invalid pid {}", args[0]),
-                    }
-                }
-            }
+                            self.proc = Some(p);
+                        }
+                        Err(e) => println!("error: {e}"),
+                    },
+                    Err(_) => println!("error: invalid pid: {pid}"),
+                },
+                _ => println!("usage: attach <pid>"),
+            },
             "detach" => {
                 self.proc = None;
                 println!("detached");
             }
-            "peek" => match (self.proc.as_ref(), args) {
-                (Some(p), [addr, ty]) => {
-                    if let Err(e) = peek_cmd(p, addr, ty) {
-                        println!("error: {e}");
+            "peek" => match (self.proc.as_ref(), args.len()) {
+                (Some(p), 1) => match self.resolve_target(args[0]) {
+                    Ok((addr, t)) => {
+                        if let Err(e) = peek_print(p, addr, t, verbose) {
+                            println!("error: {e}");
+                        }
                     }
-                }
+                    Err(e) => println!("error: {e}"),
+                },
+                (Some(p), 2) => match (parse_addr(args[0]), parse_type(args[1])) {
+                    (Ok(addr), Ok(t)) => {
+                        if let Err(e) = peek_print(p, addr, t, verbose) {
+                            println!("error: {e}");
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => println!("error: {e}"),
+                },
+                (Some(_), _) => println!("usage: {}", cmd_usage("peek").unwrap_or_default()),
                 (None, _) => println!("error: not attached (use: attach <pid>)"),
-                _ => println!("usage: peek <addr> <type>"),
             },
-            "poke" => match (self.proc.as_ref(), args) {
-                (Some(p), [addr, ty, val]) => {
-                    if let Err(e) = poke_cmd(p, addr, ty, val) {
-                        println!("error: {e}");
+            "poke" => match (self.proc.as_ref(), args.len()) {
+                (Some(p), 2) => match self.resolve_target(args[0]) {
+                    Ok((addr, t)) => {
+                        if let Err(e) = poke_cmd(p, addr, t, args[1]) {
+                            println!("error: {e}");
+                        }
                     }
-                }
+                    Err(e) => println!("error: {e}"),
+                },
+                (Some(p), 3) => match (parse_addr(args[0]), parse_type(args[1])) {
+                    (Ok(addr), Ok(t)) => {
+                        if let Err(e) = poke_cmd(p, addr, t, args[2]) {
+                            println!("error: {e}");
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => println!("error: {e}"),
+                },
+                (Some(_), _) => println!("usage: {}", cmd_usage("poke").unwrap_or_default()),
                 (None, _) => println!("error: not attached (use: attach <pid>)"),
-                _ => println!("usage: poke <addr> <type> <value>"),
             },
-            "table" => match (self.proc.as_ref(), args) {
-                (Some(p), [addr, ty, count, stride]) => {
-                    if let Err(e) = table_cmd(p, addr, ty, count, Some(stride)) {
-                        println!("error: {e}");
+            "table" => {
+                let Some(p) = self.proc.as_ref() else {
+                    println!("error: not attached (use: attach <pid>)");
+                    return true;
+                };
+                match self.parse_table_target(&args) {
+                    Ok(targs) => {
+                        if let Err(e) = print_table(p, &targs, verbose) {
+                            println!("error: {e}");
+                        }
+                    }
+                    Err(e) => println!("error: {e}"),
+                }
+            }
+            "map" => match args.as_slice() {
+                [path] => match std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read {path}: {e}"))
+                    .and_then(|text| OffsetMap::detect_and_parse(&text))
+                {
+                    Ok(mut m) => {
+                        if m.name.is_empty() {
+                            m.name = std::path::Path::new(path)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "offsetmap".to_string());
+                        }
+                        let count = m.entries.len();
+                        match offsetmap::save_stored(&m) {
+                            Ok(()) => println!("loaded and saved offsetmap \"{}\"", m.name),
+                            Err(e) => println!("loaded, but not persisted: {e}"),
+                        }
+                        println!("{count} entries — list them with 'offsets'");
+                        self.map = Some(m);
+                    }
+                    Err(e) => println!("error: {e}"),
+                },
+                [] => match &self.map {
+                    Some(m) => {
+                        println!("loaded: \"{}\" ({} entries)", m.name, m.entries.len());
+                        let names = offsetmap::list_stored();
+                        if names.is_empty() {
+                            println!("no stored offsetmaps");
+                        } else {
+                            println!("stored: {}", names.join(", "));
+                        }
+                    }
+                    None => println!(
+                        "no offsetmap loaded — load one with: map <file> \
+                         (stored: {})",
+                        match offsetmap::list_stored().is_empty() {
+                            true => "none".to_string(),
+                            false => offsetmap::list_stored().join(", "),
+                        }
+                    ),
+                },
+                _ => println!("usage: {}", cmd_usage("map").unwrap_or_default()),
+            },
+            "offsets" => match &self.map {
+                None => println!("no offsetmap loaded (use: map <file>)"),
+                Some(m) => {
+                    let filter = args.join(" ").to_lowercase();
+                    let mut shown = 0;
+                    for e in &m.entries {
+                        let label = format!("{}::{}", e.group, e.field);
+                        if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                            continue;
+                        }
+                        println!("{:<40}  {:#x}  {}", label, e.offset, e.vtype.name());
+                        shown += 1;
+                    }
+                    if shown == 0 {
+                        println!("no entries match");
                     }
                 }
-                (Some(p), [addr, ty, count]) => {
-                    if let Err(e) = table_cmd(p, addr, ty, count, None) {
-                        println!("error: {e}");
-                    }
-                }
-                (None, _) => println!("error: not attached (use: attach <pid>)"),
-                _ => println!("usage: table <addr> <type> <count> [stride]"),
             },
+            "watch" => {
+                let Some(p) = self.proc.as_ref() else {
+                    println!("error: not attached (use: attach <pid>)");
+                    return true;
+                };
+                if args.is_empty() {
+                    println!("usage: {}", cmd_usage("watch").unwrap_or_default());
+                    return true;
+                }
+                let type_arg = args.get(1).copied().and_then(ValType::from_name);
+                let resolved = match type_arg {
+                    Some(t) => parse_addr(args[0]).map(|a| (a, t)),
+                    None => self.resolve_target(args[0]),
+                };
+                let (addr, t) = match resolved {
+                    Ok(x) => x,
+                    Err(e) => {
+                        println!("error: {e}");
+                        return true;
+                    }
+                };
+                let interval = match args.get(if type_arg.is_some() { 2 } else { 1 }) {
+                    Some(s) => match s.parse::<f64>() {
+                        Ok(v) if (0.1..=60.0).contains(&v) => v,
+                        _ => {
+                            println!("error: invalid interval {s} (0.1 - 60 seconds)");
+                            return true;
+                        }
+                    },
+                    None => 1.0,
+                };
+                watch_run(p, addr, t, interval);
+            }
             other => {
                 println!("unknown command: {other} (type 'help')");
             }
         }
         true
     }
+
+    /// Resolves a "Group::Field" offsetmap target to (offset, type).
+    fn resolve_target(&self, target: &str) -> Result<(u64, ValType), String> {
+        if let Some(map) = &self.map {
+            for e in &map.entries {
+                if e.group == target || format!("{}::{}", e.group, e.field) == target {
+                    return Ok((e.offset, e.vtype));
+                }
+            }
+            return Err(format!(
+                "unknown target: {target} (list entries with 'offsets')"
+            ));
+        }
+        Err(format!(
+            "unknown target: {target} (load an offsetmap first with: map <file>)"
+        ))
+    }
+
+    /// Table arguments from either raw addr/type form or a map target.
+    fn parse_table_target(&self, args: &[&str]) -> Result<TableArgs, String> {
+        match args.len() {
+            1 | 2 => {
+                let (addr, t) = self.resolve_target(args[0])?;
+                let count: u32 = match args.get(1) {
+                    Some(s) => s.parse().map_err(|_| format!("invalid count: {s}"))?,
+                    None => 16,
+                };
+                Ok(TableArgs {
+                    pid: 0,
+                    addr,
+                    t,
+                    count,
+                    stride: t.size() as u64,
+                })
+            }
+            3 | 4 => {
+                let mut full: Vec<&str> = vec!["0", args[0], args[1], args[2]];
+                if let Some(stride) = args.get(3) {
+                    full.push(stride);
+                }
+                parse_table_args(&full).map(|mut a| {
+                    a.pid = 0;
+                    a
+                })
+            }
+            _ => Err(format!("usage: {}", cmd_usage("table").unwrap_or_default())),
+        }
+    }
 }
 
 fn cli_help() {
     println!(
-        "list                        show running processes\n\
-         attach <pid>                attach to a process\n\
-         detach                      release the attached process\n\
-         status                      show attachment state\n\
-         peek <addr> <type>          read a value\n\
-         poke <addr> <type> <value>  write a value\n\
-         table <addr> <type> <count> [stride]\n\
-                                     live table of values, like the GUI\n\
-         quit | exit                 leave interactive mode"
+        "ramona interactive commands — append -h to any command for its usage, \
+         -v for verbose output
+
+  list [-v]        list visible processes (Settings filters apply; -v adds
+                   ppid and a [root-owned] marker, and counts hidden ones)
+  attach <pid> [-v]
+                   attach to a process; polkit elevation happens
+                   automatically when ptrace permissions are missing
+  detach           release the attached process
+  status [-v]      attachment state, loaded offsetmap, and with -v the
+                   active settings values
+  peek <addr> <type> [-v]
+                   read one value (types: u8 u16 u32 u64 i8 i16 i32 i64
+                   f32 f64); -v also prints the address and byte count
+  peek <target> [-v]
+                   same, using a \"Group::Field\" name from the loaded map
+  poke <addr> <type> <value>
+                   write one value (decimal or 0x-prefixed hex)
+  poke <target> <value>
+                   write through a \"Group::Field\" name from the loaded map
+  table <addr> <type> <count> [stride] [-v]
+                   live table of <count> addresses like the GUI memory tab;
+                   -v shows the underlying error for unreadable addresses
+  table <target> [count] [-v]
+                   table over a \"Group::Field\" entry (stride = type size)
+  map <file>       load an offsetmap file (any supported format), persist
+                   it, and target entries by \"Group::Field\"
+  map              show the loaded map and the stored offsetmap names
+  offsets [filter] list loaded map entries: name, offset, type
+  watch <addr> <type> [interval]
+                   poll an address until ctrl+C (seconds, default 1)
+  watch <target> [interval]
+                   poll a \"Group::Field\" entry
+  verbose          toggle verbose mode for all commands
+  help [command]   this help, or usage for one command
+  quit | exit      leave interactive mode (ctrl+D also works)
+
+Line editing: up/down cycle command history, left/right/home/end move the
+cursor, backspace deletes a character, ctrl+backspace or ctrl+w deletes a
+word, ctrl+C or esc clears the line, ctrl+D quits."
     );
 }
 
-fn peek_cmd(proc: &platform::Process, addr: &str, ty: &str) -> Result<(), String> {
-    peek_print(proc, parse_addr(addr)?, parse_type(ty)?)
+fn cmd_usage(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "list" => Some("list [-v]"),
+        "attach" => Some("attach <pid> [-v]"),
+        "detach" => Some("detach"),
+        "status" => Some("status [-v]"),
+        "peek" => Some("peek <addr> <type> [-v]  |  peek <Group::Field> [-v]"),
+        "poke" => Some("poke <addr> <type> <value>  |  poke <Group::Field> <value>"),
+        "table" => {
+            Some("table <addr> <type> <count> [stride] [-v]  |  table <Group::Field> [count] [-v]")
+        }
+        "map" => Some("map <file>  |  map"),
+        "offsets" => Some("offsets [filter]"),
+        "watch" => Some("watch <addr> <type> [interval]  |  watch <Group::Field> [interval]"),
+        "verbose" => Some("verbose"),
+        "help" => Some("help [command]"),
+        "quit" | "exit" => Some("quit | exit"),
+        _ => None,
+    }
 }
 
-fn poke_cmd(proc: &platform::Process, addr: &str, ty: &str, val: &str) -> Result<(), String> {
-    let t = parse_type(ty)?;
+fn poke_cmd(proc: &platform::Process, addr: u64, t: ValType, val: &str) -> Result<(), String> {
     let bytes = value::parse(t, val)?;
-    let addr = parse_addr(addr)?;
     proc.write(addr, &bytes[..t.size()])?;
     println!("wrote {} {} to {addr:#x}", val, t.name());
     Ok(())
 }
 
-fn table_cmd(
-    proc: &platform::Process,
-    addr: &str,
-    ty: &str,
-    count: &str,
-    stride: Option<&str>,
-) -> Result<(), String> {
-    let default_stride = parse_type(ty)?.size().to_string();
-    let args = parse_table_args(&["0", addr, ty, count, stride.unwrap_or(&default_stride)])?;
-    print_table(proc, &args)
+/// Polls one address until ctrl+C (SIGINT is caught so the terminal and
+/// session survive).
+fn watch_run(proc: &platform::Process, addr: u64, t: ValType, interval: f64) {
+    #[cfg(unix)]
+    let prev = unsafe { signal(2, watch_sigint as *const () as usize) };
+    println!(
+        "watching {addr:#x} ({}) every {interval:.1}s — ctrl+C to stop",
+        t.name()
+    );
+    let mut buf = [0u8; 8];
+    let size = t.size();
+    let mut stop = false;
+    while !stop {
+        match proc.read(addr, &mut buf[..size]) {
+            Ok(()) => {
+                let raw: Vec<String> = buf[..size].iter().map(|b| format!("{b:02x}")).collect();
+                println!(
+                    "{:>14}  {:>20}  {}",
+                    format!("{addr:#x}"),
+                    value::format(t, &buf),
+                    raw.join(" ")
+                );
+            }
+            Err(e) => println!("{:>14}  unreadable ({e})", format!("{addr:#x}")),
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(interval);
+        while std::time::Instant::now() < end {
+            if WATCH_STOP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                stop = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        signal(2, prev);
+    }
+}
+
+static WATCH_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn watch_sigint(_sig: i32) {
+    WATCH_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
 }
 
 fn die(e: String) -> ! {
@@ -377,15 +835,54 @@ mod tests {
 
     #[test]
     fn cli_state_basic_commands() {
-        let mut st = CliState { proc: None };
+        let mut st = CliState {
+            proc: None,
+            map: None,
+            settings: Settings::default(),
+            verbose: false,
+        };
         assert!(st.exec("help"));
+        assert!(st.exec("help peek"));
         assert!(st.exec("status"));
+        assert!(st.exec("status -v"));
         assert!(st.exec(""));
         assert!(st.exec("totally unknown cmd"));
+        assert!(st.exec("peek -h"));
         assert!(st.exec("peek 0x0 u8"));
         assert!(st.exec("poke 0x0 u8 1"));
         assert!(st.exec("table 0x0 u8 4"));
+        assert!(st.exec("table 0x0 u8 4 -v"));
+        assert!(st.exec("table Bad::Target"));
+        assert!(st.exec("map"));
+        assert!(st.exec("offsets"));
+        assert!(st.exec("verbose"));
+        assert!(st.exec("list -h"));
         assert!(!st.exec("exit"));
         assert!(!st.exec("quit"));
+    }
+
+    #[test]
+    fn split_flags_extracts_h_and_v() {
+        let (pos, h, v) = split_flags(&["0x10", "-v", "u8", "--verbose", "--help"]);
+        assert_eq!(pos, vec!["0x10", "u8"]);
+        assert!(h);
+        assert!(v);
+        let (pos, h, v) = split_flags(&["-hv", "x"]);
+        assert_eq!(pos, vec!["x"]);
+        assert!(h && v);
+        let (pos, h, v) = split_flags(&["a", "b"]);
+        assert_eq!(pos, vec!["a", "b"]);
+        assert!(!h && !v);
+    }
+
+    #[test]
+    fn resolve_target_needs_map() {
+        let st = CliState {
+            proc: None,
+            map: None,
+            settings: Settings::default(),
+            verbose: false,
+        };
+        assert!(st.resolve_target("Group::Field").is_err());
     }
 }
