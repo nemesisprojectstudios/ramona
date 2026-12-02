@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.2.0-alpha`.
+  - Current line starts at `0.2.1-alpha`.
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
   - Pre-release tag (`-alpha`) stays until the project is release-stable.
@@ -47,6 +47,8 @@ src/
   daemon.rs           daemon mode: loopback-only TCP (default 48765),
                       newline-delimited JSON protocol; serve(listener) is the
                       testable core, run(port) binds + prints the listen line
+  settings.rs         user settings (exclude privileged / children, safe
+                      mode), persisted in <config>/ramona/settings.json
   value.rs            scalar value types: parse, format, sizes (ValType),
                       address parsing (decimal / 0x hex)
   json.rs             minimal JSON parser + serializer (no serde)
@@ -55,9 +57,14 @@ src/
                       via apply_types_json), ramona store schema, persistence
                       in <config>/ramona/offsetmaps (list/save/load/delete)
   platform/
-    mod.rs            platform-neutral surface (ProcessInfo, Process, list_processes)
-    linux.rs          /proc/<pid>/mem backend (std only)
-    windows.rs        kernel32 FFI backend (hand-rolled extern "system")
+    mod.rs            platform-neutral surface (ProcessInfo, Process,
+                      list_processes, prepare_gui_env no-op off Linux)
+    linux.rs          /proc/<pid>/mem backend (std only); ProcessInfo carries
+                      ppid (/proc/<pid>/stat) and privileged (dir uid == 0);
+                      prepare_gui_env() repoints XAUTHORITY/XDG_RUNTIME_DIR at
+                      the SUDO_USER session when running as root
+    windows.rs        kernel32 FFI backend (hand-rolled extern "system");
+                      privileged = pid <= 4 or SYSTEM_PROCESSES name blocklist
 tests/
   self_test.rs        value roundtrips + self-process read/write tests
 examples/
@@ -116,6 +123,12 @@ The persisted store format is ramona's own JSON schema
 `$XDG_CONFIG_HOME` or `~/.config` on Linux).
 
 ## GUI conventions (egui 0.38)
+
+- Four tabs: Processes / Memory / Offsetmaps / Settings. Settings persist
+  via `settings::Settings` (safe mode forces both process filters ON and
+  disables their checkboxes). The process list reflows into
+  `column_count(available_width())` columns of pid+name+Attach cells; the
+  grid id includes the column count so layout state resets on reflow.
 
 - `eframe::App` in 0.38 implements `ui(&mut self, &mut egui::Ui, frame)`
   (drawing) and `logic(&mut self, &Context, frame)` (polling); panels are

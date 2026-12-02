@@ -27,6 +27,7 @@ fn main() {
     }
     match rest.first().copied() {
         None | Some("gui") => {
+            ramona::platform::prepare_gui_env();
             if let Err(e) = ramona::app::run() {
                 eprintln!("error: {e}");
                 std::process::exit(1);

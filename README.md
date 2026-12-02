@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.2.0-alpha`
+`v0.2.1-alpha`
 
 ## Features
 
@@ -21,6 +21,10 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 - **Manual mode**: add any address (decimal or `0x` hex) with any scalar type
 - **Offsetmap mode**: load an offsets.json-style file; entries are shown as
   `Group::Field` names with `effective address = base + offset`
+- Process list reflows into multiple columns when the window is wide enough
+- **Settings tab** (persisted between sessions): exclude root-owned/system
+  processes (default on), exclude child processes of other listed processes
+  (default off), and **Safe mode** which forces and locks both filters ON
 - Offsetmaps are persisted between sessions (`<config>/ramona/offsetmaps`);
   every map you load is remembered, reloadable, and deletable
 - Scalar value types: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool`
@@ -315,6 +319,11 @@ if __name__ == "__main__":
   qualify. To analyse unrelated processes:
   `sudo sysctl kernel.yama.ptrace_scope=0` (session-wide), or run ramona
   with elevated rights.
+- **Linux (sudo + GUI):** ramona detects when it runs as root under `sudo`
+  and points `XAUTHORITY`/`XDG_RUNTIME_DIR` at the invoking user's session,
+  so the GUI opens on your display instead of failing with
+  "Authorization required, but no authorization protocol specified".
+  (Plain `su` without `SUDO_USER` set is not covered — use `sudo`.)
 - **Windows:** many targets require running ramona as administrator.
 
 ## Development

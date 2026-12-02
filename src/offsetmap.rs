@@ -349,9 +349,8 @@ impl OffsetMap {
     }
 }
 
-/// ramona's per-user config directory (persisted offsetmap store lives in
-/// `<config>/ramona/offsetmaps`).
-pub fn store_dir() -> Option<PathBuf> {
+/// ramona's per-user config directory (`<config>/ramona`).
+pub fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)?
     } else {
@@ -359,7 +358,12 @@ pub fn store_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?
     };
-    Some(base.join("ramona").join("offsetmaps"))
+    Some(base.join("ramona"))
+}
+
+/// Persisted offsetmap store directory (`<config>/ramona/offsetmaps`).
+pub fn store_dir() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("offsetmaps"))
 }
 
 fn slug(name: &str) -> String {

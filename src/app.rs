@@ -1,4 +1,57 @@
-//! egui front end: tabs for process attach, live memory table, offsetmaps.
+//! egui front end: tabs for process attach, live memory table, offsetmaps,
+//! and settings.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, name: &str, ppid: u32, privileged: bool) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            name: name.to_string(),
+            ppid,
+            privileged,
+        }
+    }
+
+    #[test]
+    fn filter_and_exclusions() {
+        let procs = vec![
+            proc(1, "init", 0, true),
+            proc(10, "steam", 1, false),
+            proc(11, "game", 10, false),
+            proc(12, "helper", 11, false),
+            proc(13, "steamwebhelper", 10, false),
+        ];
+        assert_eq!(visible_processes(&procs, "", false, false).len(), 5);
+
+        assert_eq!(
+            visible_processes(&procs, "steam", false, false)
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>(),
+            vec![10, 13]
+        );
+
+        let privs = visible_processes(&procs, "", true, false);
+        assert!(!privs.iter().any(|p| p.pid == 1));
+        assert_eq!(privs.len(), 4);
+
+        let tops = visible_processes(&procs, "", false, true);
+        assert_eq!(tops.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1]);
+
+        let both = visible_processes(&procs, "", true, true).is_empty();
+        assert!(both);
+    }
+
+    #[test]
+    fn columns_grow_with_width() {
+        assert_eq!(column_count(0.0), 1);
+        assert_eq!(column_count(260.0), 1);
+        assert_eq!(column_count(781.0), 3);
+        assert_eq!(column_count(10_000.0), 38);
+    }
+}
 
 use std::time::{Duration, Instant};
 
@@ -6,6 +59,7 @@ use eframe::egui;
 
 use crate::offsetmap::{self, OffsetMap};
 use crate::platform::{self, Process, ProcessInfo};
+use crate::settings::Settings;
 use crate::value::{self, ValType};
 
 const BTN: [f32; 2] = [96.0, 24.0];
@@ -27,6 +81,7 @@ enum Tab {
     Process,
     Memory,
     Offsetmaps,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +112,7 @@ struct App {
     interval: f32,
     last_poll: Instant,
     status: String,
+    settings: Settings,
 }
 
 impl Entry {
@@ -76,6 +132,7 @@ impl App {
             interval: 0.5,
             last_poll: Instant::now(),
             status: "Not attached. Open the Processes tab and attach to a process.".to_string(),
+            settings: Settings::load(),
             ..empty_state()
         }
     }
@@ -289,34 +346,52 @@ impl App {
             if Self::button(ui, "Refresh").clicked() {
                 self.refresh_processes();
             }
+            if Self::button(ui, "Settings").clicked() {
+                self.tab = Tab::Settings;
+            }
+            let s = &self.settings;
+            if s.safe_mode {
+                ui.weak("safe mode active");
+            } else if s.exclude_privileged || s.exclude_children {
+                ui.weak("filters active (see Settings)");
+            }
         });
         if self.procs.is_empty() {
             ui.add_space(4.0);
             ui.label("No processes listed yet — press Refresh.");
         }
-        let visible: Vec<ProcessInfo> = self
-            .procs
-            .iter()
-            .filter(|p| p.name.to_lowercase().contains(&self.filter.to_lowercase()))
-            .cloned()
-            .collect();
+        let visible = visible_processes(
+            &self.procs,
+            &self.filter,
+            self.settings.effective_exclude_privileged(),
+            self.settings.effective_exclude_children(),
+        );
+        let cols = column_count(ui.available_width());
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                egui::Grid::new("proc_table")
+                egui::Grid::new(("proc_table", cols))
                     .striped(true)
-                    .min_col_width(80.0)
+                    .min_col_width(220.0)
                     .show(ui, |ui| {
-                        ui.strong("PID");
-                        ui.strong("Name");
-                        ui.strong("");
-                        ui.end_row();
-                        for p in visible {
-                            ui.label(p.pid.to_string());
-                            ui.label(&p.name);
-                            if Self::button_small(ui, "Attach").clicked() {
-                                self.attach(p.pid);
+                        for chunk in visible.chunks(cols) {
+                            for p in chunk {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [56.0, 18.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(p.pid.to_string()).weak(),
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        [120.0, 18.0],
+                                        egui::Label::new(&p.name).truncate(),
+                                    );
+                                    if Self::button_small(ui, "Attach").clicked() {
+                                        self.attach(p.pid);
+                                    }
+                                });
                             }
                             ui.end_row();
                         }
@@ -473,6 +548,51 @@ impl App {
             });
     }
 
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.strong("Process list filters (saved between sessions)");
+        ui.add_space(2.0);
+        let mut s = self.settings.clone();
+        let before = s.clone();
+        let mut excl_privileged = s.effective_exclude_privileged();
+        let mut excl_children = s.effective_exclude_children();
+        ui.add_enabled(
+            !s.safe_mode,
+            egui::Checkbox::new(
+                &mut excl_privileged,
+                "Exclude root-owned / OS system processes",
+            ),
+        );
+        ui.add_enabled(
+            !s.safe_mode,
+            egui::Checkbox::new(
+                &mut excl_children,
+                "Exclude child processes of other listed processes",
+            ),
+        );
+        if !s.safe_mode {
+            s.exclude_privileged = excl_privileged;
+            s.exclude_children = excl_children;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.checkbox(&mut s.safe_mode, "Safe mode");
+        ui.weak(
+            "Safe mode forces both filters ON and locks them until disabled. \
+             Filtered processes cannot be attached or modified through ramona's \
+             process list.",
+        );
+        if s != before {
+            match s.save() {
+                Ok(()) => {
+                    self.settings = s;
+                    self.set_status("settings saved");
+                }
+                Err(e) => self.set_status(format!("settings not saved: {e}")),
+            }
+        }
+    }
+
     fn offsetmap_tab(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.strong("Load offsetmap file");
@@ -544,7 +664,34 @@ fn empty_state() -> App {
         interval: 0.5,
         last_poll: Instant::now(),
         status: String::new(),
+        settings: Settings::default(),
     }
+}
+
+/// Processes shown in the Processes tab: name filter, then the settings
+/// exclusions. With `exclude_children`, any process whose parent is in the
+/// listed set is hidden — only parentless processes (orphans / top of tree)
+/// remain.
+fn visible_processes(
+    procs: &[ProcessInfo],
+    filter: &str,
+    exclude_privileged: bool,
+    exclude_children: bool,
+) -> Vec<ProcessInfo> {
+    let filter_lc = filter.to_lowercase();
+    procs
+        .iter()
+        .filter(|p| !(exclude_privileged && p.privileged))
+        .filter(|p| filter_lc.is_empty() || p.name.to_lowercase().contains(&filter_lc))
+        .filter(|p| !exclude_children || !procs.iter().any(|q| q.pid == p.ppid))
+        .cloned()
+        .collect()
+}
+
+/// How many process cells fit into `avail` pixels (each cell reserves
+/// ~260 px: pid + name + Attach button + spacing).
+fn column_count(avail: f32) -> usize {
+    ((avail / 260.0).floor() as usize).max(1)
 }
 
 impl eframe::App for App {
@@ -562,6 +709,7 @@ impl eframe::App for App {
                     ("Processes", Tab::Process),
                     ("Memory", Tab::Memory),
                     ("Offsetmaps", Tab::Offsetmaps),
+                    ("Settings", Tab::Settings),
                 ] {
                     let active = self.tab == tab;
                     let mut text = egui::RichText::new(name);
@@ -586,6 +734,7 @@ impl eframe::App for App {
             Tab::Process => self.process_tab(ui),
             Tab::Memory => self.memory_tab(ui),
             Tab::Offsetmaps => self.offsetmap_tab(ui),
+            Tab::Settings => self.settings_tab(ui),
         });
     }
 }

@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 
 use super::ProcessInfo;
 
@@ -45,6 +46,64 @@ impl Process {
     }
 }
 
+/// Parent pid from /proc/<pid>/stat (field after the state, past `comm`).
+fn ppid_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// When run as root via sudo, the display session still belongs to the
+/// invoking user: X rejects root with "authorization required". Point the
+/// X11/Wayland environment at the invoking user's session so the GUI opens.
+pub fn prepare_gui_env() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let euid = status
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .and_then(|l| l.split_whitespace().nth(2))
+        .and_then(|s| s.parse::<u32>().ok());
+    if euid != Some(0) {
+        return;
+    }
+    let user = std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("DOAS_USER"))
+        .unwrap_or_default();
+    if user.is_empty() {
+        return;
+    }
+    let Some((uid, home)) = passwd_entry(&user) else {
+        return;
+    };
+    if std::env::var_os("XAUTHORITY").is_none() {
+        let xauth = format!("{home}/.Xauthority");
+        if std::path::Path::new(&xauth).exists() {
+            std::env::set_var("XAUTHORITY", xauth);
+        }
+    }
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let dir = format!("/run/user/{uid}");
+        if std::path::Path::new(&dir).is_dir() {
+            std::env::set_var("XDG_RUNTIME_DIR", dir);
+        }
+    }
+}
+
+/// `(uid, home)` for a user name from /etc/passwd.
+fn passwd_entry(name: &str) -> Option<(u32, String)> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[0] == name {
+            return fields[2]
+                .parse()
+                .ok()
+                .map(|uid| (uid, fields[5].to_string()));
+        }
+    }
+    None
+}
+
 pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {
     let mut out = Vec::new();
     let dir = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc: {e}"))?;
@@ -58,9 +117,19 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {
             .unwrap_or_default()
             .trim()
             .to_string();
-        if !comm.is_empty() {
-            out.push(ProcessInfo { pid, name: comm });
+        if comm.is_empty() {
+            continue;
         }
+        let ppid = ppid_of(pid).unwrap_or(0);
+        let privileged = std::fs::metadata(format!("/proc/{pid}"))
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false);
+        out.push(ProcessInfo {
+            pid,
+            name: comm,
+            ppid,
+            privileged,
+        });
     }
     out.sort_by_key(|p| p.pid);
     Ok(out)

@@ -44,6 +44,23 @@ extern "system" {
     fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
 }
 
+/// OS processes users must not tamper with (blocklist; ownership tokens
+/// would need more FFI than this dependency-free backend allows).
+const SYSTEM_PROCESSES: [&str; 12] = [
+    "system",
+    "registry",
+    "memcompression",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+];
+
 fn utf16_to_string(w: &[u16]) -> String {
     let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     String::from_utf16_lossy(&w[..len])
@@ -134,9 +151,14 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {
     };
     if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
         loop {
+            let name = utf16_to_string(&entry.sz_exe_file);
+            let pid = entry.th32_process_id;
+            let privileged = pid <= 4 || SYSTEM_PROCESSES.contains(&name.to_lowercase().as_str());
             out.push(ProcessInfo {
-                pid: entry.th32_process_id,
-                name: utf16_to_string(&entry.sz_exe_file),
+                pid,
+                name,
+                ppid: entry.th32_parent_process_id,
+                privileged,
             });
             if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                 break;
