@@ -75,6 +75,13 @@ pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
             "OpenProcess({pid}) failed (target may need admin rights or is protected)"
         ));
     }
+    let regions = regions_from_handle(handle);
+    unsafe { CloseHandle(handle) };
+    Ok(regions)
+}
+
+/// VirtualQueryEx walk over an already-open process handle.
+fn regions_from_handle(handle: Handle) -> Vec<MemRegion> {
     let mut regions = Vec::new();
     let mut address = 0usize;
     let mut mbi = MemoryBasicInformation {
@@ -113,8 +120,7 @@ pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
             break;
         }
     }
-    unsafe { CloseHandle(handle) };
-    Ok(regions)
+    regions
 }
 
 /// PAGE_* protection to rwx-style string.
@@ -212,6 +218,12 @@ impl Process {
             ));
         }
         Ok(())
+    }
+
+    /// Committed memory ranges of the attached process, via the handle
+    /// held at open time.
+    pub fn regions(&self) -> Result<Vec<MemRegion>, String> {
+        Ok(regions_from_handle(self.handle))
     }
 }
 

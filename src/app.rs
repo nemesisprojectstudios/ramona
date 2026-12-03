@@ -342,7 +342,7 @@ impl App {
             self.set_status("not attached");
             return;
         };
-        match platform::memory_regions(p.pid()) {
+        match p.regions() {
             Ok(regions) => {
                 self.regions = platform::merge_regions(&regions);
                 let n = self.regions.len();

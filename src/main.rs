@@ -2,7 +2,7 @@ use ramona::lineedit;
 use ramona::offsetmap::{self, OffsetMap};
 use ramona::platform;
 use ramona::settings::Settings;
-use ramona::value::{self, ValType};
+use ramona::value::{self, ValType, ValueFmt};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,6 +51,13 @@ fn main() {
             }
         } else {
             rest.push(arg.to_string());
+            // poke and conv own their flag parsing (the value format flags
+            // -h/-d and the conv source aliases are not global options), so
+            // everything after these subcommands stays raw for them.
+            if arg == "poke" || arg == "conv" {
+                rest.extend(it.by_ref().map(String::from));
+                break;
+            }
         }
     }
     if version {
@@ -84,6 +91,7 @@ fn main() {
         Some("list") => cmd_list(),
         Some("peek") => cmd_peek(&rest[1..]),
         Some("poke") => cmd_poke(&rest[1..]),
+        Some("conv") => cmd_conv(&rest[1..]),
         Some("table") => cmd_table(&rest[1..]),
         Some("regions") => cmd_regions(&rest[1..]),
         Some("launch") => cmd_launch(&rest[1..]),
@@ -136,7 +144,11 @@ Usage:
                     \"Group::Field\", list_offsets, shutdown (see README)
   ramona list
   ramona peek <pid> <addr> <type>
-  ramona poke <pid> <addr> <type> <value>
+  ramona poke <pid> <addr> <type> [-h|-d] <value>
+                    write a value; -h/--hex (default) = raw little-endian
+                    bytes (\"16 22 4B A1\"), -d/--dec = decimal
+  ramona conv -f|--from bin|dec|hex <value>
+                    print a number's decimal, hexadecimal and binary forms
   ramona table <pid> <addr> <type> <count> [stride]
                     live table of values at <count> addresses, like the GUI
   ramona regions <pid>
@@ -145,7 +157,7 @@ Usage:
                     start an executable as a child of ramona, attach to it,
                     and open the interactive console (no elevation needed)
   ramona -C|--cli [flags]
-                    interactive mode (list/attach/peek/poke/table/map/watch)
+                    interactive mode (list/attach/peek/poke/table/map/watch/conv)
 
 Options:
   -C, --cli            interactive mode
@@ -176,6 +188,18 @@ sessions.",
 
 fn parse_addr(s: &str) -> Result<u64, String> {
     value::parse_addr(s)
+}
+
+/// Strips one pair of matching surrounding quotes; interactive input is
+/// whitespace-split without shell processing, so shell-style quoted
+/// values keep their quote characters.
+fn strip_quotes(s: &str) -> &str {
+    for q in ['"', '\''] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
 }
 
 fn parse_type(s: &str) -> Result<ValType, String> {
@@ -227,17 +251,126 @@ fn peek_print(
 }
 
 fn cmd_poke(args: &[String]) {
-    if args.len() != 4 {
+    let mut fmt: Option<ValueFmt> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    for arg in args {
+        let flag = match arg.as_str() {
+            "--hex" => Some(ValueFmt::Hex),
+            "--dec" => Some(ValueFmt::Dec),
+            "--help" => usage(),
+            _ if arg.len() > 1 && arg.starts_with('-') => {
+                for ch in arg[1..].chars() {
+                    match ch {
+                        'h' | 'd' => {
+                            let f = if ch == 'h' {
+                                ValueFmt::Hex
+                            } else {
+                                ValueFmt::Dec
+                            };
+                            if fmt.replace(f).is_some() {
+                                die("value format given twice (-h and -d)".to_string());
+                            }
+                        }
+                        _ => usage(),
+                    }
+                }
+                None
+            }
+            _ => {
+                pos.push(arg);
+                None
+            }
+        };
+        if let Some(f) = flag {
+            if fmt.replace(f).is_some() {
+                die("value format given twice (-h and -d)".to_string());
+            }
+        }
+    }
+    let fmt = fmt.unwrap_or(ValueFmt::Hex);
+    if pos.len() < 4 {
         usage();
     }
-    let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
-    let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
-    let bytes = value::parse(t, &args[3]).unwrap_or_else(|e| die(e));
+    let pid: u32 = pos[0].parse().unwrap_or_else(|_| usage());
+    let addr = parse_addr(pos[1]).unwrap_or_else(|e| die(e));
+    let t = parse_type(pos[2]).unwrap_or_else(|e| die(e));
+    let joined = pos[3..].join("");
+    let text = strip_quotes(&joined);
+    let bytes = fmt.parse_value(t, text).unwrap_or_else(|e| die(e));
     let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
     proc.write(addr, &bytes[..t.size()])
         .unwrap_or_else(|e| die(e));
-    println!("wrote {} {} to {addr:#x}", args[3], t.name());
+    println!("wrote {} {} to {addr:#x}", text, t.name());
+}
+
+/// Number base converter: `conv -f|--from|-s|--source bin|dec|hex <value>`
+/// prints the same number in all three bases (the value is an unsigned
+/// 64-bit integer; whitespace in it is ignored).
+fn cmd_conv(args: &[String]) {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match conv_text(&refs) {
+        Ok(text) => println!("{text}"),
+        Err(e) => die(e),
+    }
+}
+
+/// Shared conv implementation for the top-level command and the
+/// interactive command; returns the formatted output block.
+fn conv_text(args: &[&str]) -> Result<String, String> {
+    const ALIASES: [&str; 4] = ["-f", "-s", "--from", "--source"];
+    let mut src: Option<&str> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(arg) = it.next() {
+        if ALIASES.contains(&arg) {
+            if src.is_some() {
+                return Err("conv: source format given twice".to_string());
+            }
+            src = Some(
+                it.next()
+                    .ok_or_else(|| "conv: missing source format (bin|dec|hex)".to_string())?,
+            );
+        } else {
+            rest.push(arg);
+        }
+    }
+    let src = src
+        .ok_or("conv: missing source format (use: conv -f|--from bin|dec|hex <value>)")?
+        .to_ascii_lowercase();
+    let radix = match src.as_str() {
+        "bin" => 2u32,
+        "dec" => 10,
+        "hex" => 16,
+        _ => {
+            return Err(format!(
+                "conv: unknown source format: {src} (use bin, dec or hex)"
+            ))
+        }
+    };
+    let digits: String = rest.join("");
+    if digits.is_empty() {
+        return Err("conv: missing value".to_string());
+    }
+    let valid = match radix {
+        2 => digits.bytes().all(|b| b == b'0' || b == b'1'),
+        10 => digits.bytes().all(|b| b.is_ascii_digit()),
+        _ => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+    };
+    if !valid {
+        return Err(format!(
+            "conv: invalid {} value: \"{digits}\"",
+            match radix {
+                2 => "binary",
+                10 => "decimal",
+                _ => "hexadecimal",
+            }
+        ));
+    }
+    let value = u64::from_str_radix(&digits, radix)
+        .map_err(|_| format!("conv: value too large (max 64-bit): \"{digits}\""))?;
+    Ok(format!(
+        "-> decimal: {value}\n-> hexadecimal: {value:X}\n-> binary: {value:b}"
+    ))
 }
 
 fn cmd_regions(args: &[String]) {
@@ -245,7 +378,10 @@ fn cmd_regions(args: &[String]) {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
-    let regions = platform::memory_regions(pid).unwrap_or_else(|e| die(e));
+    // Open through the platform so elevation (polkit) kicks in for
+    // root-owned targets instead of failing on the maps file.
+    let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
+    let regions = proc.regions().unwrap_or_else(|e| die(e));
     print_regions(&regions);
 }
 
@@ -475,6 +611,21 @@ impl CliState {
         let Some(cmd) = parts.first().copied() else {
             return true;
         };
+        if cmd == "poke" {
+            return self.exec_poke(&parts[1..]);
+        }
+        if cmd == "conv" {
+            return match conv_text(&parts[1..]) {
+                Ok(text) => {
+                    println!("{text}");
+                    true
+                }
+                Err(e) => {
+                    println!("error: {e}");
+                    true
+                }
+            };
+        }
         let (args, help_flag, verbose_flag) = split_flags(&parts[1..]);
         let verbose = self.verbose || verbose_flag;
         if cmd == "help" {
@@ -695,26 +846,6 @@ impl CliState {
                 (Some(_), _) => println!("usage: {}", cmd_usage("peek").unwrap_or_default()),
                 (None, _) => println!("error: not attached (use: attach <pid>)"),
             },
-            "poke" => match (self.proc.as_ref(), args.len()) {
-                (Some(p), 2) => match self.resolve_target(args[0]) {
-                    Ok((addr, t)) => {
-                        if let Err(e) = poke_cmd(p, addr, t, args[1]) {
-                            println!("error: {e}");
-                        }
-                    }
-                    Err(e) => println!("error: {e}"),
-                },
-                (Some(p), 3) => match (parse_addr(args[0]), parse_type(args[1])) {
-                    (Ok(addr), Ok(t)) => {
-                        if let Err(e) = poke_cmd(p, addr, t, args[2]) {
-                            println!("error: {e}");
-                        }
-                    }
-                    (Err(e), _) | (_, Err(e)) => println!("error: {e}"),
-                },
-                (Some(_), _) => println!("usage: {}", cmd_usage("poke").unwrap_or_default()),
-                (None, _) => println!("error: not attached (use: attach <pid>)"),
-            },
             "table" => {
                 let Some(p) = self.proc.as_ref() else {
                     println!("error: not attached (use: attach <pid>)");
@@ -773,24 +904,25 @@ impl CliState {
                 _ => println!("usage: {}", cmd_usage("map").unwrap_or_default()),
             },
             "regions" => {
-                let pid = match args.first().map(|s| s.to_string()) {
-                    Some(p) => match p.parse::<u32>() {
-                        Ok(pid) => pid,
-                        Err(_) => {
-                            println!("error: invalid pid: {p}");
-                            return true;
-                        }
-                    },
-                    None => match self.proc.as_ref() {
-                        Some(p) => p.pid(),
-                        None => {
-                            println!("error: not attached (attach first or use: regions <pid>)");
+                let requested = args.first().and_then(|s| s.parse::<u32>().ok());
+                let attached = self.proc.as_ref();
+                let result = match (requested, attached) {
+                    (None, Some(p)) => p.regions().map(|r| (r, p.pid())),
+                    (None, None) => {
+                        println!("error: not attached (attach first or use: regions <pid>)");
+                        return true;
+                    }
+                    (Some(pid), Some(p)) if p.pid() == pid => p.regions().map(|r| (r, pid)),
+                    (Some(pid), _) => match platform::Process::open(pid) {
+                        Ok(p) => p.regions().map(|r| (r, pid)),
+                        Err(e) => {
+                            println!("error: {e}");
                             return true;
                         }
                     },
                 };
-                match platform::memory_regions(pid) {
-                    Ok(regions) => {
+                match result {
+                    Ok((regions, pid)) => {
                         println!("{} regions of pid {pid}:", regions.len());
                         print_regions(&regions);
                     }
@@ -891,6 +1023,96 @@ impl CliState {
     }
 
     /// Resolves a "Group::Field" offsetmap target to (offset, type).
+    /// The poke command parses its own flags because -h/--hex selects the
+    /// raw LE byte format here and cannot mean help: help is `help poke`
+    /// or the long --help, -d/--dec selects decimal, hex is the default.
+    /// Both addressing forms are kept: by raw address + type and through a
+    /// "Group::Field" target from the loaded map. Whitespace inside the
+    /// value is ignored, so unquoted multi-word values work.
+    fn exec_poke(&self, args: &[&str]) -> bool {
+        let mut fmt: Option<ValueFmt> = None;
+        let mut verbose = self.verbose;
+        let mut help = false;
+        let mut pos: Vec<&str> = Vec::new();
+        for arg in args {
+            let flag = match *arg {
+                "--hex" => Some(ValueFmt::Hex),
+                "--dec" => Some(ValueFmt::Dec),
+                "--help" => {
+                    help = true;
+                    None
+                }
+                "--verbose" => {
+                    verbose = true;
+                    None
+                }
+                _ if arg.len() > 1 && arg.starts_with('-') => {
+                    for ch in arg[1..].chars() {
+                        match ch {
+                            'h' | 'd' => {
+                                let f = if ch == 'h' {
+                                    ValueFmt::Hex
+                                } else {
+                                    ValueFmt::Dec
+                                };
+                                if fmt.replace(f).is_some() {
+                                    println!("error: value format given twice (-h and -d)");
+                                    return true;
+                                }
+                            }
+                            'v' => verbose = true,
+                            _ => pos.push(arg),
+                        }
+                    }
+                    None
+                }
+                _ => {
+                    pos.push(arg);
+                    None
+                }
+            };
+            if let Some(f) = flag {
+                if fmt.replace(f).is_some() {
+                    println!("error: value format given twice (-h and -d)");
+                    return true;
+                }
+            }
+        }
+        if help {
+            println!("usage: {}", cmd_usage("poke").unwrap_or_default());
+            return true;
+        }
+        let Some(p) = self.proc.as_ref() else {
+            println!("error: not attached (use: attach <pid>)");
+            return true;
+        };
+        let (resolved, value) = if pos.len() >= 3 && ValType::from_name(pos[1]).is_some() {
+            (
+                parse_addr(pos[0]).map(|a| (a, ValType::from_name(pos[1]).unwrap_or(ValType::U64))),
+                strip_quotes(&pos[2..].join(" ")).to_string(),
+            )
+        } else if pos.len() >= 2 {
+            let joined = pos[1..].join(" ");
+            (
+                self.resolve_target(pos[0]),
+                strip_quotes(&joined).to_string(),
+            )
+        } else {
+            println!("usage: {}", cmd_usage("poke").unwrap_or_default());
+            return true;
+        };
+        match resolved {
+            Ok((addr, t)) => {
+                if let Err(e) = poke_cmd(p, addr, t, &value, fmt.unwrap_or(ValueFmt::Hex), verbose)
+                {
+                    println!("error: {e}");
+                }
+            }
+            Err(e) => println!("error: {e}"),
+        }
+        true
+    }
+
     fn resolve_target(&self, target: &str) -> Result<(u64, ValType), String> {
         if let Some(map) = &self.map {
             for e in &map.entries {
@@ -958,10 +1180,17 @@ fn cli_help() {
                    f32 f64); -v also prints the address and byte count
   peek <target> [-v]
                    same, using a \"Group::Field\" name from the loaded map
-  poke <addr> <type> <value>
-                   write one value (decimal or 0x-prefixed hex)
-  poke <target> <value>
+  poke <addr> <type> [-h|-d] <value>
+                   write one value; the format is chosen explicitly, no
+                   auto detection: -h/--hex (default) = raw little-endian
+                   bytes exactly as the RAW (LE) columns show them
+                   (\"16 22 4B A1\"), -d/--dec = decimal; spaces in the
+                   value are ignored
+  poke <target> [-h|-d] <value>
                    write through a \"Group::Field\" name from the loaded map
+  conv -f|-s|--from|--source bin|dec|hex <value>
+                   convert a number between bases: prints its decimal,
+                   hexadecimal and binary forms (unsigned 64-bit)
   table <addr> <type> <count> [stride] [-v]
                    live table of <count> addresses like the GUI memory tab;
                    -v shows the underlying error for unreadable addresses
@@ -1000,7 +1229,10 @@ fn cmd_usage(cmd: &str) -> Option<&'static str> {
         "detach" => Some("detach"),
         "status" => Some("status [-v]"),
         "peek" => Some("peek <addr> <type> [-v]  |  peek <Group::Field> [-v]"),
-        "poke" => Some("poke <addr> <type> <value>  |  poke <Group::Field> <value>"),
+        "poke" => Some(
+            "poke <addr> <type> [-h|-d] <value>  |  poke <Group::Field> [-h|-d] <value>\n  value format: -h/--hex = raw LE bytes (default), -d/--dec = decimal"
+        ),
+        "conv" => Some("conv -f|-s|--from|--source bin|dec|hex <value>"),
         "table" => {
             Some("table <addr> <type> <count> [stride] [-v]  |  table <Group::Field> [count] [-v]")
         }
@@ -1020,10 +1252,30 @@ fn cmd_usage(cmd: &str) -> Option<&'static str> {
     }
 }
 
-fn poke_cmd(proc: &platform::Process, addr: u64, t: ValType, val: &str) -> Result<(), String> {
-    let bytes = value::parse(t, val)?;
+fn poke_cmd(
+    proc: &platform::Process,
+    addr: u64,
+    t: ValType,
+    val: &str,
+    fmt: ValueFmt,
+    verbose: bool,
+) -> Result<(), String> {
+    let bytes = fmt.parse_value(t, val)?;
+    let compact: String = val.split_whitespace().collect();
+    if verbose {
+        let raw: Vec<String> = bytes[..t.size()]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        eprintln!(
+            "verbose: writing {} bytes of {} to {addr:#x}: {}",
+            t.size(),
+            t.name(),
+            raw.join(" ")
+        );
+    }
     proc.write(addr, &bytes[..t.size()])?;
-    println!("wrote {} {} to {addr:#x}", val, t.name());
+    println!("wrote {compact} {} to {addr:#x}", t.name());
     Ok(())
 }
 

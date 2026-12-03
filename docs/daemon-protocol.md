@@ -47,9 +47,20 @@ Request/response reference:
    `target` resolves against the active map (base + offset, entry type);
    `addr` is a raw address (u64 by default unless `type` is given).
 
-{"cmd":"poke","target":"Humanoid::Health","value":"100"}
-{"cmd":"poke","addr":"0x7ffc00000184","type":"f32","value":"100"}
+{"cmd":"poke","target":"Humanoid::Health","value":"42C80000"}
+{"cmd":"poke","addr":"0x7ffc00000184","type":"f32","value":"100","fmt":"dec"}
     -> {"ok":true}
+   The value format is explicit, never auto-detected: the default
+   `"fmt":"hex"` reads `value` as **raw little-endian bytes** — exactly
+   the byte sequence of peek's `"hex"` reply (`"42C80000"`); `"dec"
+   reads a decimal number. Spaces inside `value` are ignored.
+
+{"cmd":"regions"}
+    -> {"ok":true,"regions":[{"start":"0x562f85226000","end":"0x562f85228000",
+        "perms":"r--p","name":"/usr/bin/sleep"}, ...]}
+   Memory ranges of the attached process. `start`/`end` are 0x-prefixed
+   hex **strings** because JSON numbers (f64) cannot hold full 64-bit
+   addresses exactly; parse them like any other ramona address.
 ```
 
 State is per-daemon: one attached process, one active map, one base

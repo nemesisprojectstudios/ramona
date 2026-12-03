@@ -100,6 +100,25 @@ fn peek_mapped_memory(stream: &mut TcpStream) {
     let bad = roundtrip(stream, r#"{"cmd":"peek","addr":"0x1000","type":"u8"}"#);
     assert_eq!(bad.get("ok"), Some(&Json::Bool(false)));
 
+    let regions = roundtrip(stream, r#"{"cmd":"regions"}"#);
+    assert_eq!(
+        regions.get("ok"),
+        Some(&Json::Bool(true)),
+        "regions: {regions:?}"
+    );
+    let Json::Arr(list) = regions.get("regions").expect("regions array") else {
+        panic!("regions is not an array");
+    };
+    assert!(!list.is_empty(), "attached process has no regions");
+    let first = &list[0];
+    let start = first.get("start").and_then(Json::as_str).expect("start");
+    let end = first.get("end").and_then(Json::as_str).expect("end");
+    assert!(
+        start.starts_with("0x"),
+        "start must be a hex string: {start}"
+    );
+    assert!(end.starts_with("0x"), "end must be a hex string: {end}");
+
     let _ = roundtrip(stream, r#"{"cmd":"detach"}"#);
 }
 

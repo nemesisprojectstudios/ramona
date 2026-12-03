@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.4.0-alpha`
+`v0.4.1-alpha`
 
 ## Features
 
@@ -127,7 +127,9 @@ endpoint, its schema, and the auto-detection rules.
 ramona list                                # show running processes
 ramona regions <pid>                       # valid readable ranges (use these!)
 ramona peek <pid> 0x7ffc00 f32             # read a value
-ramona poke <pid> 0x7ffc00 u32 99          # write a value
+ramona poke <pid> 0x7ffc00 u32 630000      # write raw LE bytes (hex, default)
+ramona poke <pid> 0x7ffc00 u32 -d 99       # write a decimal value
+ramona conv -f dec 99                      # -> decimal / hexadecimal / binary
 ramona table <pid> 0x7ffc00 f32 8 4        # live table: 8 rows, stride 4
 ramona launch ./game --server              # launch under ramona + attach
 ramona -C                                  # interactive mode
@@ -157,7 +159,9 @@ editing:
 [ramona]# offsets health                  # list matching entries
 [ramona]# peek Humanoid::Health -v        # by Group::Field, verbose
 [ramona]# table Humanoid::Position 8 -v
-[ramona]# poke Humanoid::Health 100
+[ramona]# poke Humanoid::Health 42C80000   # hex = raw LE bytes (default)
+[ramona]# poke Humanoid::Health -d 100     # decimal instead
+[ramona]# conv -f dec 100                  # -> decimal/hexadecimal/binary
 [ramona]# watch Humanoid::Health 0.5      # poll until ctrl+C
 [ramona]# launch ./game --server          # child of ramona, auto-attached
 [ramona]# monitored                       # attached + launched processes
@@ -176,8 +180,15 @@ attached to.
 
 Commands: `list`, `attach <pid>`, `detach`, `status`, `peek`, `poke`,
 `table`, `regions`, `map`, `offsets`, `watch`, `launch`, `monitored`,
-`kill <pid>`, `terminate <pid>`, `clear`, `verbose`,
+`kill <pid>`, `terminate <pid>`, `clear`, `conv`, `verbose`,
 `help [command]`, `quit`.
+
+`poke` values have no auto-detected format: `-h`/`--hex` (the default)
+reads the value as **raw little-endian bytes** — exactly the byte sequence
+the `RAW (LE)` columns and the daemon's `hex` replies show — while
+`-d`/`--dec` reads a decimal number. Spaces inside the value are ignored
+(`16 22 4B A1` and `16224BA1` are the same value). `conv -f|--from|-s|
+--source bin|dec|hex <value>` converts a number between the three bases.
 Every command accepts `-h` (usage) and `-v` (verbose output, including
 verbose errors as the command runs; `table -v` shows the underlying
 error for unreadable addresses). Editing keys: up/down cycle history,
@@ -197,10 +208,10 @@ root, so the display/session problems of running GUIs under `sudo`
 disappear. The helper is shut down when you detach or exit.
 
 Elevation prompts never block the interface: the GUI performs the attach
-on a worker thread (the status bar shows the wait), and if no desktop
-authentication agent answers, ramona registers a `pkttyagent`
-fallback so the prompt appears on the terminal instead (the fallback
-agent is registered before the request and its prompt output stays
+on a worker thread (the status bar shows the wait), and when ramona runs
+in a terminal it also registers a `pkttyagent` agent **before** the first
+`pkexec` request (once per session), so a prompt appears on the terminal
+when no desktop authentication agent is running (its prompt output stays
 attached to the terminal — the `==== AUTHENTICATING ===` banner and
 password prompt must be visible for it to be usable). The wait is
 capped at 2 minutes, and if `pkexec` exits early its own error message
@@ -241,7 +252,10 @@ one response object per line.
 {"cmd":"set_base","addr":"0x7ffc00000000"}       -> {"ok":true}
 {"cmd":"list_offsets","filter":"health"}         -> {"ok":true,"offsets":[{"target":"Humanoid::Health",..}]}
 {"cmd":"peek","target":"Humanoid::Health"}       -> {"ok":true,"value":"..","hex":"..","type":"f32","addr":N}
-{"cmd":"poke","target":"Humanoid::Health","value":"100"} -> {"ok":true}
+{"cmd":"poke","target":"Humanoid::Health","value":"42C80000"} -> {"ok":true}
+                             ("fmt":"dec" switches the value to decimal;
+                              default "hex" = raw LE bytes)
+{"cmd":"regions"}                                -> {"ok":true,"regions":[{"start":"0x..","end":"0x..","perms":"rw-","name":".."}]}
 {"cmd":"shutdown"}                               -> {"ok":true} (daemon exits)
 ```
 
@@ -265,7 +279,8 @@ with Ramona(binary="./ramona", port=48765) as ramona:
     ramona.set_base(0x7ffc00000000)                      # module base
     health = ramona.peek(target="Humanoid::Health")      # -> dict(value, hex, type, addr)
     print("health:", health["value"])
-    ramona.poke("200", target="Humanoid::Health")        # write memory
+    ramona.poke("42C80000", target="Humanoid::Health")   # raw LE hex (default)
+    ramona.poke("100", target="Humanoid::Health", fmt="dec")  # decimal
 # leaving the with-block sends shutdown and stops the daemon
 ```
 
@@ -389,8 +404,11 @@ class Ramona:
             req["type"] = type
         return self.call(**req)
 
-    def poke(self, value, target=None, addr=None):
+    def poke(self, value, target=None, addr=None, fmt=None):
+        """value is raw LE hex by default ("42C80000"); fmt="dec" for decimal."""
         req = {"cmd": "poke", "value": value}
+        if fmt:
+            req["fmt"] = fmt
         req["target" if target is not None else "addr"] = target if target is not None else addr
         return self.call(**req)
 
@@ -434,7 +452,8 @@ def main():
         # To peek/poke, attach to a target process first:
         #   ramona.attach(1234)
         #   print(ramona.peek(target="Humanoid::Health"))
-        #   ramona.poke("100", target="Humanoid::Health")
+        #   ramona.poke("42C80000", target="Humanoid::Health")       # raw LE hex
+        #   ramona.poke("100", target="Humanoid::Health", fmt="dec") # decimal
     print("daemon shut down cleanly")
 
 

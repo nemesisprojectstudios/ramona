@@ -13,7 +13,15 @@
 //!   set_base {addr}           -> base address added to all map offsets
 //!   list_offsets {filter?}    -> {"ok":true,"offsets":[{target,offset,type}]}
 //!   peek {target|addr, type?} -> {"ok":true,"value","hex","type","addr"}
-//!   poke {target|addr, value} -> write the value -> {"ok":true}
+//!   poke {target|addr, value, fmt?}
+//!                          -> write the value -> {"ok":true}; "fmt" is
+//!                             "hex" (default) for raw little-endian bytes
+//!                             ("16 22 4B A1") or "dec" for decimal
+//!   regions                   -> {"ok":true,"regions":[{"start","end",
+//!                                 "perms","name"}]} for the attached
+//!                                 process; start/end are 0x-hex strings
+//!                                 (JSON numbers cannot hold full 64-bit
+//!                                 addresses exactly)
 //!
 //! `target` addresses an entry as "Group::Field" (offset + base, entry's
 //! type); `addr` is a raw address (decimal or 0x-prefixed, u64 by default
@@ -208,9 +216,34 @@ fn dispatch(req: &str, state: &mut DaemonState) -> (Json, bool) {
         }
         "peek" => peek_poke(&root, state, false),
         "poke" => peek_poke(&root, state, true),
+        "regions" => match state.process.as_ref() {
+            Some(process) => match process.regions() {
+                Ok(regions) => ok(vec![("regions", regions_json(&regions))]),
+                Err(e) => err(&e),
+            },
+            None => err("not attached to a process"),
+        },
         _ => err("unknown command"),
     };
     (reply, false)
+}
+
+/// Regions array for replies; addresses are 0x-hex strings because JSON
+/// numbers (f64) lose precision above 2^53 (kernel-space mappings).
+fn regions_json(regions: &[platform::MemRegion]) -> Json {
+    Json::Arr(
+        regions
+            .iter()
+            .map(|r| {
+                json::obj(vec![
+                    ("start", json::s(&format!("{:#x}", r.start))),
+                    ("end", json::s(&format!("{:#x}", r.end))),
+                    ("perms", json::s(&r.perms)),
+                    ("name", json::s(&r.name)),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn peek_poke(req: &Json, state: &mut DaemonState, write: bool) -> Json {
@@ -225,7 +258,12 @@ fn peek_poke(req: &Json, state: &mut DaemonState, write: bool) -> Json {
         let Some(text) = req.get("value").and_then(Json::as_str) else {
             return err("poke: missing \"value\"");
         };
-        let bytes = match value::parse(vtype, text) {
+        let fmt = match req.get("fmt").and_then(Json::as_str).unwrap_or("hex") {
+            "hex" => value::ValueFmt::Hex,
+            "dec" => value::ValueFmt::Dec,
+            other => return err(&format!("poke: unknown \"fmt\": {other} (use hex or dec)")),
+        };
+        let bytes = match fmt.parse_value(vtype, text) {
             Ok(b) => b,
             Err(e) => return err(&e),
         };
@@ -360,15 +398,30 @@ mod tests {
         );
         assert!(map.contains("\"entries\":1"), "{map}");
 
+        let poke_dec = request(
+            &mut stream,
+            r#"{"cmd":"poke","target":"Test::Flag","value":"255","fmt":"dec"}"#,
+        );
+        assert!(poke_dec.contains("\"ok\":true"), "{poke_dec}");
+        assert_eq!(TARGET.load(std::sync::atomic::Ordering::Relaxed), 255);
+
+        // Default format is hex = raw LE bytes, exactly like the peek
+        // reply's "hex" field: 21436587a9cbed0f <-> 0x0fedcba987654321.
         let poke = request(
             &mut stream,
-            r#"{"cmd":"poke","target":"Test::Flag","value":"0x0fedcba987654321"}"#,
+            r#"{"cmd":"poke","target":"Test::Flag","value":"21436587a9cbed0f"}"#,
         );
         assert!(poke.contains("\"ok\":true"), "{poke}");
         assert_eq!(
             TARGET.load(std::sync::atomic::Ordering::Relaxed),
             0x0fedcba987654321
         );
+
+        let bad_fmt = request(
+            &mut stream,
+            r#"{"cmd":"poke","target":"Test::Flag","value":"1","fmt":"bin"}"#,
+        );
+        assert!(bad_fmt.contains("use hex or dec"), "{bad_fmt}");
 
         let peek = request(&mut stream, r#"{"cmd":"peek","target":"Test::Flag"}"#);
         assert!(peek.contains("1147797409030816545"), "{peek}");

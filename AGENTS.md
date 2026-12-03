@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.4.0-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.4.1-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -43,19 +43,27 @@ src/
                       `-D`/`--daemon` [--port N] runs the daemon;
                       `-C`/`--cli` runs the interactive `[ramona]#` console;
                       `launch <exe>` starts a child + attaches + opens the
-                      console; `list` / `peek` / `poke` / `table` exercise
-                      the backend via CLI (CliState::exec drives interactive
-                      commands; interactive commands also include clear,
-                      launch, monitored, kill, terminate; launched children
-                      are tracked in CliState and reaped on monitored/kill).
-                      Short flags cluster in any order: -C -D -S -r -c -V -h
-                      (long: --cli --daemon --safe-mode --show-rootowned
-                      --hide-child --version --help); -S/-r/-c write the
-                      matching persisted Settings values. Every interactive
-                      command parses trailing -h/--help (usage line) and
-                      -v/--verbose (verbose errors/output); watch catches
-                      SIGINT so ctrl+C stops polling without killing the
-                      session
+                      console; `list` / `peek` / `poke` / `table` / `conv`
+                      exercise the backend via CLI (CliState::exec drives
+                      interactive commands; interactive commands also include
+                      clear, launch, monitored, kill, terminate; launched
+                      children are tracked in CliState and reaped on
+                      monitored/kill). Short flags cluster in any order:
+                      -C -D -S -r -c -V -h (long: --cli --daemon --safe-mode
+                      --show-rootowned --hide-child --version --help); -S/-r/-c
+                      write the matching persisted Settings values. Every
+                      interactive command parses trailing -h/--help (usage
+                      line) and -v/--verbose (verbose errors/output); watch
+                      catches SIGINT so ctrl+C stops polling without killing
+                      the session. EXCEPTIONS that parse their own flags
+                      (bypassing split_flags in exec, and the global arg loop
+                      passes everything after them through raw): `poke` — its
+                      -h/--hex selects the raw-LE value format (default) and
+                      cannot mean help (help = `help poke` or --help),
+                      -d/--dec selects decimal; and `conv` — -f/-s/--from/
+                      --source introduce the source base (bin|dec|hex).
+                      Interactive input keeps shell-style quotes literally,
+                      so poke values get one matching quote pair stripped
   lib.rs              library root
   app.rs              egui application: tabs (Processes / Memory / Monitored /
                       Offsetmaps / Settings), uniform-sized controls, live
@@ -72,7 +80,13 @@ src/
   settings.rs         user settings (exclude privileged / children, safe
                       mode), persisted in <config>/ramona/settings.json
   value.rs            scalar value types: parse, format, sizes (ValType),
-                      address parsing (decimal / 0x hex)
+                      address parsing (decimal / 0x hex); ValueFmt selects a
+                      poke value's format explicitly (Hex default / Dec, no
+                      auto detection) and parse_value strips whitespace then
+                      parses; parse_hex_le reads raw LE bytes ("16 22 4B A1"
+                      -> bytes 16 22 4B A1, right-zero-padded to the type's
+                      size, rejects odd digit counts / non-hex / 0x prefix /
+                      overlong input)
   json.rs             minimal JSON parser + serializer (no serde)
   lineedit.rs         interactive line editor: raw-mode terminal input on
                       unix (termios/poll via hand-rolled extern "C", no
@@ -88,12 +102,16 @@ src/
                       via apply_types_json), ramona store schema, persistence
                       in <config>/ramona/offsetmaps (list/save/load/delete)
   platform/
-    mod.rs            platform-neutral surface (ProcessInfo, Process,
-                      list_processes, memory_regions/MemRegion,
-                      launch, kill_process, process_name,
-                      merge_regions — collapses adjacent same-name
-                      same-perm maps into named ranges,
-                      prepare_gui_env no-op off Linux)
+    mod.rs            platform-neutral surface (ProcessInfo, Process
+                      (open/read/write/regions), list_processes,
+                      memory_regions/MemRegion, launch, kill_process,
+                      process_name, merge_regions — collapses adjacent
+                      same-name same-perm maps into named ranges,
+                      prepare_gui_env no-op off Linux). Region listing for
+                      an ATTACHED process always goes through
+                      Process::regions — never platform::memory_regions,
+                      which the unprivileged process may not be able to
+                      service (elevated targets serve it via the helper)
     linux.rs          /proc/<pid>/mem backend (std only); ProcessInfo carries
                       ppid (/proc/<pid>/stat) and privileged (dir uid == 0);
                       Process is an enum: Local (/proc file) or Remote
@@ -101,18 +119,22 @@ src/
                       /proc/<pid>/mem, RemoteMem::spawn launches
                       `pkexec sh -c "exec <self> --daemon --port <free>"`
                       (polkit agent dialog), attaches over the loopback JSON
-                      protocol and proxies peek/poke via size-mapped scalar
-                      types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts the helper
-                      down. RemoteMem::spawn tries plain pkexec FIRST (the
-                      desktop agent shows its dialog) and only registers a
-                      pkttyagent fallback when that fails AND stdin is a
-                      tty — spawning pkttyagent unconditionally displaces
-                      the session's desktop agent, and the fallback keeps
-                      its stdio attached (nulled stdio hides the
-                      ==== AUTHENTICATING ==== prompt) and is registered
-                      ~300 ms BEFORE the retrying pkexec so polkit sees an
-                      agent; pkexec stderr is captured and quoted when it
-                      exits early; deadline 2 minutes with an agent hint.
+                      protocol and proxies peek/poke/regions via size-mapped
+                      scalar types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts
+                      the helper down. pkttyagent is registered BEFORE the
+                      first pkexec attempt (pkexec fails outright when no
+                      agent is registered at ask time — a
+                      register-after-failure scheme can never authenticate
+                      on the first try): once per session via a global
+                      OnceLock<Mutex<Option<Child>>>, only when stdin is a
+                      tty, respawned if it exited, never killed; its stdio
+                      stays attached (nulled stdio hides the
+                      ==== AUTHENTICATING ==== prompt) and it gets ~300 ms
+                      to settle so polkit sees an agent; on desktops it
+                      coexists with the session's graphical agent (which
+                      keeps priority). pkexec stderr is captured and quoted
+                      when it exits early; deadline 2 minutes with an agent
+                      hint.
                       kill_process: SIGTERM/SIGKILL via hand-rolled kill(2).
                       The daemon's peek reply
                       "hex" field is RAW little-endian byte pairs without a
@@ -190,7 +212,10 @@ object per line with a `"cmd"` field, one response object per line with an
 `list_processes`, `attach{pid}` / `detach`, `load_map{content, name?}`
 (auto-detects the format, persists via save_stored, activates),
 `set_base{addr}`, `list_offsets{filter?}`, `peek{target|addr, type?}`,
-`poke{target|addr, value}`. A `target` is `"Group::Field"` resolved against
+`poke{target|addr, value, fmt?}` (fmt "hex" default = raw LE bytes,
+"dec" = decimal), `regions` (memory ranges of the attached process;
+start/end are 0x-hex strings because JSON numbers lose precision above
+2^53). A `target` is `"Group::Field"` resolved against
 base + offset with the entry's type; `addr` is a raw address (u64 unless
 `type` is given). State is per-daemon (one attached process, one active map);
 connections are handled sequentially. Keep the daemon GUI-independent: it

@@ -90,6 +90,85 @@ fn pad<const N: usize>(bytes: [u8; N]) -> [u8; 8] {
     out
 }
 
+/// The input format of a poke value, chosen explicitly with -h/--hex or
+/// -d/--dec (there is no auto detection; unspecified means hex).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueFmt {
+    Hex,
+    Dec,
+}
+
+impl ValueFmt {
+    pub fn from_flags(hex: bool, dec: bool) -> Result<ValueFmt, String> {
+        match (hex, dec) {
+            (true, true) => Err("value format given twice (-h and -d)".to_string()),
+            (true, false) => Ok(ValueFmt::Hex),
+            (false, true) => Ok(ValueFmt::Dec),
+            (false, false) => Ok(ValueFmt::Hex),
+        }
+    }
+
+    pub fn from_name(s: &str) -> Result<ValueFmt, String> {
+        match s {
+            "hex" => Ok(ValueFmt::Hex),
+            "dec" => Ok(ValueFmt::Dec),
+            _ => Err(format!(
+                "unknown value format: {s} (use \"hex\" or \"dec\")"
+            )),
+        }
+    }
+
+    /// Parses a poke value: whitespace is removed first ("16 22 4B A1"
+    /// becomes "16224BA1"), then the string is format-checked and parsed
+    /// as raw little-endian bytes (hex, the default) or as a number (dec).
+    pub fn parse_value(self, t: ValType, s: &str) -> Result<[u8; 8], String> {
+        let compact: String = s.split_whitespace().collect();
+        match self {
+            ValueFmt::Hex => parse_hex_le(t, &compact),
+            ValueFmt::Dec => parse(t, &compact),
+        }
+    }
+}
+
+/// Parses a hex input string into the raw little-endian bytes of type
+/// `t`: the digits are the byte sequence exactly as the RAW (LE) columns
+/// display it — "16 22 4B A1" writes the bytes 16 22 4B A1. Shorter
+/// input is zero-padded on the right (little-endian order). Errors on
+/// non-hex characters, odd digit counts (whole bytes only), an `0x`
+/// prefix (input is already hexadecimal), and input longer than the
+/// type.
+pub fn parse_hex_le(t: ValType, s: &str) -> Result<[u8; 8], String> {
+    if s.is_empty() {
+        return Err("empty hex value".to_string());
+    }
+    if !s.len().is_multiple_of(2) {
+        return Err(format!(
+            "invalid hex value: \"{s}\" (hex input is raw LE bytes and needs \
+             whole byte pairs)"
+        ));
+    }
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid hex value: \"{s}\" (hex digits only; drop any 0x \
+             prefix — hex input is already hexadecimal)"
+        ));
+    }
+    let n = s.len() / 2;
+    if n > t.size() {
+        return Err(format!(
+            "hex value is {n} bytes, more than the {}-byte type {}",
+            t.size(),
+            t.name()
+        ));
+    }
+    let mut out = [0u8; 8];
+    for (i, pair) in s.as_bytes().chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16)
+            .map_err(|_| format!("invalid hex value: \"{s}\""))?;
+    }
+    Ok(out)
+}
+
 /// Parses a user-supplied string into little-endian bytes of type `t`.
 /// Integers accept decimal or `0x`-prefixed hexadecimal.
 pub fn parse(t: ValType, s: &str) -> Result<[u8; 8], String> {
@@ -140,5 +219,65 @@ pub fn format(t: ValType, bytes: &[u8]) -> String {
                 "false".to_string()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_le_parses_raw_bytes() {
+        let bytes = ValueFmt::Hex
+            .parse_value(ValType::U32, "16 22 4B A1")
+            .unwrap();
+        assert_eq!(&bytes[..4], &[0x16, 0x22, 0x4b, 0xa1]);
+        assert_eq!(
+            ValueFmt::Hex.parse_value(ValType::U32, "16224ba1").unwrap(),
+            bytes
+        );
+        let padded = ValueFmt::Hex.parse_value(ValType::U32, "1B").unwrap();
+        assert_eq!(&padded[..4], &[0x1b, 0, 0, 0]);
+        let f32_bytes = ValueFmt::Hex
+            .parse_value(ValType::F32, "00 00 c5 42")
+            .unwrap();
+        assert_eq!(f32::from_le_bytes(f32_bytes[..4].try_into().unwrap()), 98.5);
+        let b = ValueFmt::Hex.parse_value(ValType::Bool, "01").unwrap();
+        assert_eq!(b[0], 1);
+    }
+
+    #[test]
+    fn hex_le_rejects_bad_input() {
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "").is_err());
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "B").is_err());
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "0x1b").is_err());
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "zz").is_err());
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "11 22 33").is_err());
+        assert!(ValueFmt::Hex.parse_value(ValType::U8, "1122").is_err());
+        assert!(ValueFmt::Hex
+            .parse_value(ValType::U8, "11223344556677889900")
+            .is_err());
+    }
+
+    #[test]
+    fn dec_compacts_and_parses() {
+        assert_eq!(
+            ValueFmt::Dec.parse_value(ValType::U32, "1 000").unwrap()[..4].to_vec(),
+            1000u32.to_le_bytes().to_vec()
+        );
+        assert_eq!(
+            ValueFmt::Dec.parse_value(ValType::F64, "1.5").unwrap()[..8].to_vec(),
+            1.5f64.to_le_bytes().to_vec()
+        );
+        assert!(ValueFmt::Dec.parse_value(ValType::U8, "300").is_err());
+    }
+
+    #[test]
+    fn fmt_flags_and_names() {
+        assert_eq!(ValueFmt::from_flags(false, false).unwrap(), ValueFmt::Hex);
+        assert_eq!(ValueFmt::from_flags(false, true).unwrap(), ValueFmt::Dec);
+        assert!(ValueFmt::from_flags(true, true).is_err());
+        assert_eq!(ValueFmt::from_name("dec").unwrap(), ValueFmt::Dec);
+        assert!(ValueFmt::from_name("bin").is_err());
     }
 }

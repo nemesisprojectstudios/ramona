@@ -4,6 +4,51 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.1-alpha
+
+### Fixed
+
+- **Memory ranges with elevated processes**: the ranges browser (and the
+  `regions` command) read the target's mapping list as the *unprivileged*
+  ramona process, so root-owned targets attached through the polkit helper
+  always failed with "cannot read /proc/<pid>/maps: Permission denied".
+  Region listing is now part of the platform `Process` API: local opens
+  read `/proc/<pid>/maps` themselves, elevated opens ask the root-owned
+  helper daemon via the new `regions` daemon command, and the Windows
+  backend walks the already-held process handle.
+- **Polkit authentication failed on the first try** (e.g. the pkttyagent
+  terminal prompt): the terminal agent was only registered *after* the
+  first `pkexec` attempt failed, but `pkexec` fails outright when no agent
+  is registered at ask time. `pkttyagent` is now registered **before** the
+  first elevation attempt (once per session, never killed, reaped and
+  respawned if it exits), so the first prompt is answerable; on desktops
+  the session's graphical agent keeps priority, so registering the
+  terminal agent alongside it changes nothing for GUI users.
+
+### Added
+
+- **Explicit value formats for `poke`** (no auto detection): `-h`/`--hex`
+  (the default) reads the value as **raw little-endian bytes** — exactly
+  the byte sequence the `RAW (LE)` table columns and the daemon's `hex`
+  replies show, so what you see is what you write — while `-d`/`--dec`
+  reads a decimal number. Spaces inside the value are ignored
+  (`16 22 4B A1` == `16224BA1`), quoted values work in interactive mode,
+  and input is format-checked (hex digits / decimal digits, whole bytes,
+  no value longer than the type). Applies to the top-level `ramona poke`,
+  the interactive `poke`, and the daemon `poke` (new optional `"fmt"`:
+  `"hex"` default / `"dec"`).
+- **`conv` command** (top-level and interactive):
+  `conv -f|-s|--from|--source bin|dec|hex <value>` converts an unsigned
+  64-bit number between bases and prints its decimal, hexadecimal and
+  binary forms.
+- Daemon protocol: `regions` command (start/end as 0x-hex strings — JSON
+  numbers cannot hold full 64-bit addresses).
+
+### Changed
+
+- Daemon `poke` values are now interpreted as raw LE hex by default (send
+  `"fmt":"dec"` for the old decimal reading) — matching the CLI.
+
 ## v0.4.0-alpha
 
 ### Added

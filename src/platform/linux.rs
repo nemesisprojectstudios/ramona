@@ -2,15 +2,16 @@
 //!
 //! When a process cannot be opened because of ptrace permissions, ramona
 //! elevates through polkit: it spawns a second, root-owned instance of
-//! itself in daemon mode via `pkexec` (this triggers the desktop's polkit
-//! agent dialog) and serves reads/writes through it, so the GUI/CLI stays
-//! unprivileged and no `sudo` is needed.
+//! itself in daemon mode via `pkexec` (this triggers the polkit agent
+//! dialog) and serves reads/writes/regions through it, so the GUI/CLI
+//! stays unprivileged and no `sudo` is needed.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use super::{MemRegion, ProcessInfo};
 
@@ -114,14 +115,57 @@ impl Process {
             Backend::Remote(remote) => remote.write(addr, data),
         }
     }
+
+    /// Memory ranges of the target. Local backends read
+    /// /proc/<pid>/maps; elevated (Remote) backends ask the root-owned
+    /// helper daemon, because the unprivileged ramona process cannot read
+    /// another user's maps file even though the helper can.
+    pub fn regions(&self) -> Result<Vec<MemRegion>, String> {
+        match &self.backend {
+            Backend::Local { .. } => memory_regions(self.pid),
+            Backend::Remote(remote) => remote.regions(),
+        }
+    }
 }
 
 /// A root-owned ramona daemon (spawned via pkexec) serving this process's
 /// memory over the loopback JSON protocol.
 struct RemoteMem {
     child: RefCell<Child>,
-    agent: RefCell<Option<Child>>,
     stream: RefCell<BufReader<std::net::TcpStream>>,
+}
+
+/// The session's terminal polkit agent, registered once and kept alive
+/// for the whole ramona run. The `Child` handle is retained only so the
+/// agent can be reaped if it exits; it is never killed.
+static TTY_AGENT: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+/// Makes sure a polkit agent can answer for this process before pkexec
+/// runs: when stdin is a terminal, registers pkttyagent (once per session
+/// unless it died, in which case it is respawned) and gives the authority
+/// time to see it. Returns true when a terminal agent is answering.
+fn ensure_tty_agent() -> bool {
+    let slot = TTY_AGENT.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return true,
+            Ok(Some(_)) | Err(_) => *guard = None,
+        }
+    }
+    if !stdin_is_tty() {
+        return false;
+    }
+    match spawn_tty_agent() {
+        Ok(child) => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            *guard = Some(child);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 impl RemoteMem {
@@ -135,56 +179,34 @@ impl RemoteMem {
             "ramona: waiting for polkit authorization for pid {pid} — \
              a dialog or terminal prompt should appear (up to 2 minutes)…"
         );
-        // Phase 1: plain pkexec — the desktop's polkit agent (if any) shows
-        // its dialog. Only if that fails and stdin is a terminal do we
-        // register a pkttyagent fallback (phase 2): spawning it
-        // unconditionally would replace the session's desktop agent, and its
-        // password prompt would go to a hidden stderr.
-        let mut agent = None;
-        let result = match pkexec_daemon(&exe, port) {
-            Ok(ok) => Ok(ok),
-            Err(e1) => {
-                if !stdin_is_tty() {
-                    Err(format!(
-                        "{e1}. Hint: no desktop polkit agent answered. Install your \
-                         desktop's authentication agent (polkit-gnome, polkit-kde-agent, \
-                         lxpolkit, …) or run ramona from a terminal, where a terminal \
-                         prompt can be used."
-                    ))
-                } else {
-                    eprintln!(
-                        "ramona: no polkit dialog appeared — retrying with a \
-                         terminal prompt (pkttyagent)…"
-                    );
-                    agent = spawn_tty_agent();
-                    // The agent must be registered with the polkit authority
-                    // before pkexec asks; otherwise polkit answers "no
-                    // authentication agent" before the prompt exists.
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    pkexec_daemon(&exe, port)
-                }
+        // The terminal agent is registered BEFORE the first pkexec attempt:
+        // pkexec fails outright when no agent is registered at ask time, so
+        // a spawn-after-failure scheme can never authenticate on the first
+        // try. On a desktop the registered pkttyagent coexists with the
+        // session's agent (the desktop agent keeps priority for graphical
+        // sessions); when no desktop agent exists, the terminal prompt is
+        // what makes authentication possible at all.
+        let have_tty_agent = ensure_tty_agent();
+        let (child, stream) = pkexec_daemon(&exe, port).map_err(|e| {
+            if have_tty_agent {
+                e
+            } else {
+                format!(
+                    "{e}. Hint: no polkit agent answered. Install your \
+                     desktop's authentication agent (polkit-gnome, polkit-kde-agent, \
+                     lxpolkit, …) or run ramona from a terminal, where a terminal \
+                     prompt can be used."
+                )
             }
+        })?;
+        let remote = RemoteMem {
+            child: RefCell::new(child),
+            stream: RefCell::new(BufReader::new(stream)),
         };
-        match result {
-            Ok((child, stream)) => {
-                let remote = RemoteMem {
-                    child: RefCell::new(child),
-                    agent: RefCell::new(agent),
-                    stream: RefCell::new(BufReader::new(stream)),
-                };
-                remote
-                    .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
-                    .map_err(|e| format!("elevated helper refused pid {pid}: {e}"))?;
-                Ok(remote)
-            }
-            Err(e) => {
-                if let Some(mut a) = agent {
-                    let _ = a.kill();
-                    let _ = a.wait();
-                }
-                Err(e)
-            }
-        }
+        remote
+            .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
+            .map_err(|e| format!("elevated helper refused pid {pid}: {e}"))?;
+        Ok(remote)
     }
 
     /// Sends one request line and reads one reply line (JSON object).
@@ -242,6 +264,59 @@ impl RemoteMem {
                 .to_string())
         }
     }
+
+    /// Memory ranges of the target, served by the elevated helper (the
+    /// unprivileged ramona process cannot read the maps file itself).
+    fn regions(&self) -> Result<Vec<MemRegion>, String> {
+        let line = self.call("{\"cmd\":\"regions\"}")?;
+        let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
+        parse_regions_reply(&reply)
+    }
+}
+
+/// Parses the daemon's `regions` reply. Addresses arrive as 0x-hex
+/// strings because JSON numbers (f64) cannot hold full 64-bit values
+/// exactly.
+fn parse_regions_reply(reply: &crate::json::Json) -> Result<Vec<MemRegion>, String> {
+    if reply.get("ok") != Some(&crate::json::Json::Bool(true)) {
+        return Err(reply
+            .get("error")
+            .and_then(crate::json::Json::as_str)
+            .unwrap_or("helper returned no regions")
+            .to_string());
+    }
+    let items = reply
+        .get("regions")
+        .and_then(crate::json::Json::as_arr)
+        .ok_or_else(|| "helper returned no regions".to_string())?;
+    items
+        .iter()
+        .map(|item| {
+            let start = item
+                .get("start")
+                .and_then(crate::json::Json::as_str)
+                .ok_or_else(|| "region missing \"start\"".to_string())?;
+            let end = item
+                .get("end")
+                .and_then(crate::json::Json::as_str)
+                .ok_or_else(|| "region missing \"end\"".to_string())?;
+            Ok(MemRegion {
+                start: crate::value::parse_addr(start)?,
+                end: crate::value::parse_addr(end)?,
+                perms: item
+                    .get("perms")
+                    .and_then(crate::json::Json::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(crate::json::Json::as_str)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("[anon]")
+                    .to_string(),
+            })
+        })
+        .collect()
 }
 
 impl Drop for RemoteMem {
@@ -254,26 +329,18 @@ impl Drop for RemoteMem {
         if let Ok(mut child) = self.child.try_borrow_mut() {
             let _ = child.wait();
         }
-        if let Ok(mut agent) = self.agent.try_borrow_mut() {
-            if let Some(mut a) = agent.take() {
-                let _ = a.kill();
-                let _ = a.wait();
-            }
-        }
     }
 }
 
-/// Best-effort fallback agent: pkttyagent registers a text-mode polkit
-/// agent on this process so pkexec can prompt on the terminal when no
-/// desktop authentication agent is running. Its stdio stays attached so
-/// the "==== AUTHENTICATING ===" prompt is actually visible. Failures
-/// are ignored.
-fn spawn_tty_agent() -> Option<Child> {
+/// Registers a text-mode polkit agent on this process so pkexec can
+/// prompt on the terminal when no desktop authentication agent is running
+/// (or as a second, terminal-answering agent alongside it). Its stdio
+/// stays attached so the "==== AUTHENTICATING ===" prompt is visible.
+fn spawn_tty_agent() -> Result<Child, std::io::Error> {
     Command::new("pkttyagent")
         .arg("--process")
         .arg(std::process::id().to_string())
         .spawn()
-        .ok()
 }
 
 /// One pkexec attempt: starts the elevated daemon and returns its child
@@ -605,6 +672,28 @@ mod tests {
         assert_eq!(regions[2].name, "[stack]");
         assert_eq!(regions[3].perms, "--xp");
         assert!(parse_maps("garbage").is_empty());
+    }
+
+    #[test]
+    fn parses_regions_reply() {
+        let reply = crate::json::parse(
+            "{\"ok\":true,\"regions\":[{\"start\":\"0x7f0000000000\",\
+             \"end\":\"0x7f0000010000\",\"perms\":\"r-xp\",\"name\":\"/usr/bin/sleep\"},\
+             {\"start\":\"0x1\",\"end\":\"0x2\",\"perms\":\"rw-p\",\"name\":\"\"}]}",
+        )
+        .unwrap();
+        let regions = parse_regions_reply(&reply).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].start, 0x7f0000000000);
+        assert_eq!(regions[0].end, 0x7f0000010000);
+        assert_eq!(regions[0].perms, "r-xp");
+        assert_eq!(regions[0].name, "/usr/bin/sleep");
+        assert_eq!(regions[1].name, "[anon]");
+
+        let bad = crate::json::parse("{\"ok\":false,\"error\":\"nope\"}").unwrap();
+        assert_eq!(parse_regions_reply(&bad).unwrap_err(), "nope");
+        let no_array = crate::json::parse("{\"ok\":true}").unwrap();
+        assert!(parse_regions_reply(&no_array).is_err());
     }
 
     #[test]
