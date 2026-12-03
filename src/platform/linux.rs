@@ -157,6 +157,10 @@ impl RemoteMem {
                          terminal prompt (pkttyagent)…"
                     );
                     agent = spawn_tty_agent();
+                    // The agent must be registered with the polkit authority
+                    // before pkexec asks; otherwise polkit answers "no
+                    // authentication agent" before the prompt exists.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
                     pkexec_daemon(&exe, port)
                 }
             }
@@ -261,13 +265,13 @@ impl Drop for RemoteMem {
 
 /// Best-effort fallback agent: pkttyagent registers a text-mode polkit
 /// agent on this process so pkexec can prompt on the terminal when no
-/// desktop authentication agent is running. Failures are ignored.
+/// desktop authentication agent is running. Its stdio stays attached so
+/// the "==== AUTHENTICATING ===" prompt is actually visible. Failures
+/// are ignored.
 fn spawn_tty_agent() -> Option<Child> {
     Command::new("pkttyagent")
         .arg("--process")
         .arg(std::process::id().to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .ok()
 }
@@ -284,7 +288,7 @@ fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), S
             shell_quote(exe)
         ))
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             format!(
@@ -293,11 +297,24 @@ fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), S
                  must be running in your desktop session)"
             )
         })?;
+    let stderr = child.stderr.take();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait().ok().flatten() {
+            let why = stderr
+                .and_then(|mut s| {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
+                    Some(buf.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(": {s}"))
+                .unwrap_or_default();
             return Err(format!(
-                "polkit authorization ended early (exit status: {status})"
+                "polkit authorization ended early (exit status: {status}){why}. \
+                 Hint: an authentication agent must be running \
+                 (polkit-gnome, polkit-kde-agent, lxpolkit, …); from a \
+                 terminal ramona can prompt there instead."
             ));
         }
         match std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -400,6 +417,37 @@ fn parse_maps(text: &str) -> Vec<MemRegion> {
             })
         })
         .collect()
+}
+
+/// Launches a child process with inherited stdio; returns the handle so
+/// the caller can track and reap it.
+pub fn launch(path: &str, args: &[String]) -> Result<Child, String> {
+    Command::new(path)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("cannot launch {path}: {e}"))
+}
+
+/// Ends a process: SIGTERM when graceful, SIGKILL otherwise.
+pub fn kill_process(pid: u32, graceful: bool) -> Result<(), String> {
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, if graceful { SIGTERM } else { SIGKILL }) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("cannot signal pid {pid}: {err}"));
+    }
+    Ok(())
+}
+
+pub fn process_name(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Parent pid from /proc/<pid>/stat (field after the state, past `comm`).

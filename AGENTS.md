@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.3.0-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.4.0-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -42,8 +42,12 @@ src/
   main.rs             entry point: no args / `gui` launches the GUI;
                       `-D`/`--daemon` [--port N] runs the daemon;
                       `-C`/`--cli` runs the interactive `[ramona]#` console;
-                      `list` / `peek` / `poke` / `table` exercise the backend
-                      via CLI (CliState::exec drives interactive commands).
+                      `launch <exe>` starts a child + attaches + opens the
+                      console; `list` / `peek` / `poke` / `table` exercise
+                      the backend via CLI (CliState::exec drives interactive
+                      commands; interactive commands also include clear,
+                      launch, monitored, kill, terminate; launched children
+                      are tracked in CliState and reaped on monitored/kill).
                       Short flags cluster in any order: -C -D -S -r -c -V -h
                       (long: --cli --daemon --safe-mode --show-rootowned
                       --hide-child --version --help); -S/-r/-c write the
@@ -53,8 +57,15 @@ src/
                       SIGINT so ctrl+C stops polling without killing the
                       session
   lib.rs              library root
-  app.rs              egui application: tabs (Processes / Memory / Offsetmaps),
-                      uniform-sized controls, live table, value editing
+  app.rs              egui application: tabs (Processes / Memory / Monitored /
+                      Offsetmaps / Settings), uniform-sized controls, live
+                      table, value editing, memory ranges browser (merged
+                      regions + per-range popup: type dropdown re-strides the
+                      listing, 128 rows/page, only the visible page is read —
+                      never read a whole range), launch-and-attach (children
+                      of ramona are ptrace-attachable without elevation),
+                      kill/terminate with confirmation dialog; children are
+                      reaped via try_wait in poll()
   daemon.rs           daemon mode: loopback-only TCP (default 48765),
                       newline-delimited JSON protocol; serve(listener) is the
                       testable core, run(port) binds + prints the listen line
@@ -79,6 +90,9 @@ src/
   platform/
     mod.rs            platform-neutral surface (ProcessInfo, Process,
                       list_processes, memory_regions/MemRegion,
+                      launch, kill_process, process_name,
+                      merge_regions — collapses adjacent same-name
+                      same-perm maps into named ranges,
                       prepare_gui_env no-op off Linux)
     linux.rs          /proc/<pid>/mem backend (std only); ProcessInfo carries
                       ppid (/proc/<pid>/stat) and privileged (dir uid == 0);
@@ -93,9 +107,14 @@ src/
                       desktop agent shows its dialog) and only registers a
                       pkttyagent fallback when that fails AND stdin is a
                       tty — spawning pkttyagent unconditionally displaces
-                      the session's desktop agent and its prompt goes to a
-                      hidden stderr, so no dialog ever appears; deadline
-                      2 minutes with an agent hint. The daemon's peek reply
+                      the session's desktop agent, and the fallback keeps
+                      its stdio attached (nulled stdio hides the
+                      ==== AUTHENTICATING ==== prompt) and is registered
+                      ~300 ms BEFORE the retrying pkexec so polkit sees an
+                      agent; pkexec stderr is captured and quoted when it
+                      exits early; deadline 2 minutes with an agent hint.
+                      kill_process: SIGTERM/SIGKILL via hand-rolled kill(2).
+                      The daemon's peek reply
                       "hex" field is RAW little-endian byte pairs without a
                       0x prefix ("0000c642"); decode_hex parses hex pairs,
                       never parse_addr (which would read it as decimal and
@@ -111,6 +130,8 @@ src/
                       DBUS_SESSION_BUS_ADDRESS from its environ — this is
                       what makes `sudo ramona` open the user's display
     windows.rs        kernel32 FFI backend (hand-rolled extern "system");
+                      kill_process uses OpenProcess+TerminateProcess (no
+                      SIGTERM equivalent — both kill and terminate use it);
                       privileged = pid <= 4 or SYSTEM_PROCESSES name blocklist
 tests/
   self_test.rs        value roundtrips + self-process read/write tests

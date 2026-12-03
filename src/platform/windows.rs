@@ -48,6 +48,7 @@ extern "system" {
         buffer: *mut MemoryBasicInformation,
         length: usize,
     ) -> usize;
+    fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
 }
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -218,6 +219,41 @@ impl Drop for Process {
     fn drop(&mut self) {
         unsafe { CloseHandle(self.handle) };
     }
+}
+
+/// Launches a child process with inherited stdio; returns the handle so
+/// the caller can track it.
+pub fn launch(path: &str, args: &[String]) -> Result<std::process::Child, String> {
+    std::process::Command::new(path)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("cannot launch {path}: {e}"))
+}
+
+/// Ends a process. Windows has no SIGTERM equivalent, so both graceful
+/// and hard termination use TerminateProcess.
+pub fn kill_process(pid: u32, _graceful: bool) -> Result<(), String> {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle == 0 {
+        return Err(format!(
+            "OpenProcess({pid}) failed (access denied or process gone)"
+        ));
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return Err(format!("TerminateProcess({pid}) failed"));
+    }
+    Ok(())
+}
+
+pub fn process_name(pid: u32) -> Option<String> {
+    list_processes()
+        .ok()?
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.name)
 }
 
 pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {

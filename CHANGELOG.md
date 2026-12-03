@@ -4,6 +4,46 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.0-alpha
+
+### Added
+
+- **Memory tab redesign — memory ranges browser**: when a process is
+  attached, the tab now lists the target's **named memory ranges** (the
+  GUI twin of the `regions` command, with adjacent same-name mappings
+  merged into one row). Previously the tab was empty until an offsetmap
+  was loaded or addresses were added by hand, and the Refresh button
+  appeared to do nothing. Clicking **Browse** on a range opens a popup
+  window listing the addresses inside it — like the `table` command —
+  with a value-type dropdown that re-strides and reinterprets the whole
+  listing, prev/next page navigation (128 addresses per page), a jump-to-
+  address box, live values, and an editable field per address. Only the
+  visible page is read, so gigabyte ranges stay responsive.
+- **Launch process and attach**: a **Launch** form on the Processes tab
+  (executable path + arguments) and a `launch` CLI command (interactive
+  and top-level `ramona launch <exe> [args…]`) start an executable as a
+  child of ramona and attach to it. Children are ptrace-attachable
+  without elevation, so no polkit round trip and no manual PID hunting.
+- **Monitored tab**: lists the attached process and every process ramona
+  launched (PID, name, running/exited state) with Attach, Terminate and
+  Kill buttons behind a confirmation dialog, plus the launch form.
+- CLI `kill <pid>` (SIGKILL) and `terminate <pid>` (SIGTERM) with a
+  safe-mode guard against root-owned/system targets, a `monitored`
+  listing, and a `clear` command (ANSI clear screen).
+- CLI `attach` now shows the process name after the PID
+  (`attached to pid 1234 (game)`), `detach` names what was detached, and
+  `status` shows the name too.
+
+### Fixed
+
+- **Polkit text prompts were invisible**: the `pkttyagent` fallback
+  registered its terminal prompt with stdout/stderr discarded, so the
+  `==== AUTHENTICATING ===` banner and password prompt could never be
+  seen; the agent is also now registered with a short delay *before*
+  pkexec asks, closing the race where polkit answered "no authentication
+  agent found" before the fallback was listening. `pkexec` stderr is
+  captured and quoted verbatim when authorization ends early.
+
 ## v0.3.0-alpha
 
 ### Fixed

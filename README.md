@@ -9,18 +9,33 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.3.0-alpha`
+`v0.4.0-alpha`
 
 ## Features
 
 - Graphical interface (egui) with tabs: **Processes**, **Memory**,
-  **Offsetmaps** — uniform-sized buttons and controls throughout
+  **Monitored**, **Offsetmaps** — uniform-sized buttons and controls
+  throughout
 - Attach to any running process and watch a live table of memory values
   with auto-refresh at a configurable interval
+- **Memory ranges browser**: the Memory tab lists the target's named
+  memory ranges (like the `regions` command); click **Browse** to open a
+  popup listing the addresses inside a range — pick a value type from the
+  dropdown to re-stride and reinterpret the listing, jump to any address,
+  and edit every value in place
 - Edit live memory: type a new value and press Set — written immediately
 - **Manual mode**: add any address (decimal or `0x` hex) with any scalar type
 - **Offsetmap mode**: load an offsets.json-style file; entries are shown as
   `Group::Field` names with `effective address = base + offset`
+- **Launch process and attach**: start an executable under ramona (GUI
+  button on the Processes tab, `launch` in the CLI). Launched processes
+  are children of ramona, so attaching needs no polkit elevation — the
+  whole monitor setup (start, permissions, PID hunt) collapses to one
+  action
+- **Monitored tab** (`kill`/`terminate` in the CLI): everything ramona
+  owns or is attached to in one list, with Attach, Terminate (SIGTERM /
+  TerminateProcess) and Kill (SIGKILL) actions behind a confirmation
+  dialog; safe mode blocks signaling root-owned/system processes
 - Process list reflows into multiple columns when the window is wide enough
 - **Settings tab** (persisted between sessions): exclude root-owned/system
   processes (default on), exclude child processes of other listed processes
@@ -65,11 +80,17 @@ Requires only a stable Rust toolchain. No system libraries beyond OpenGL.
 ramona            # launch the GUI (default)
 ```
 
-1. **Processes** — refresh, pick a process, press Attach (or attach by PID).
-2. **Memory** — add addresses manually, or load an offsetmap in the
-   Offsetmaps tab first. Watch values live (Auto + interval slider), edit a
-   value in the Edit column and press Set to write it into the target.
-3. **Offsetmaps** — load a file in the offsets.json schema (see below);
+1. **Processes** — refresh, pick a process, press Attach (or attach by
+   PID), or type an executable path and press **Launch** to start it under
+   ramona and attach immediately.
+2. **Memory** — browse the target's named memory ranges; **Browse** opens
+   a range popup with a type dropdown, page navigation, an address jump
+   box, and an editable value per address. Add addresses manually or load
+   an offsetmap (Offsetmaps tab) for a named entries table. Watch values
+   live (Auto + interval slider); Rescan refreshes the range list.
+3. **Monitored** — the attached process and every process ramona launched,
+   with Attach / Terminate / Kill buttons and a launch form.
+4. **Offsetmaps** — load a file in the offsets.json schema (see below);
    choose a module base address in the Memory tab. All loaded maps are
    stored and available next session.
 
@@ -108,6 +129,7 @@ ramona regions <pid>                       # valid readable ranges (use these!)
 ramona peek <pid> 0x7ffc00 f32             # read a value
 ramona poke <pid> 0x7ffc00 u32 99          # write a value
 ramona table <pid> 0x7ffc00 f32 8 4        # live table: 8 rows, stride 4
+ramona launch ./game --server              # launch under ramona + attach
 ramona -C                                  # interactive mode
 ramona -CS                                 # interactive + safe mode lock
 
@@ -137,12 +159,24 @@ editing:
 [ramona]# table Humanoid::Position 8 -v
 [ramona]# poke Humanoid::Health 100
 [ramona]# watch Humanoid::Health 0.5      # poll until ctrl+C
+[ramona]# launch ./game --server          # child of ramona, auto-attached
+[ramona]# monitored                       # attached + launched processes
+[ramona]# terminate 12345                 # SIGTERM (kill = SIGKILL)
+[ramona]# clear                           # clear the terminal
 [ramona]# detach
 [ramona]# quit
 ```
 
+`attach` reports the process name after the PID and `detach` names what
+was detached. `launch <exe> [args…]` starts an executable as a child of
+ramona and attaches to it — children are attachable without polkit
+elevation — and the top-level `ramona launch <exe> [args…]` does the same
+before opening the console. `monitored` lists everything ramona owns or is
+attached to.
+
 Commands: `list`, `attach <pid>`, `detach`, `status`, `peek`, `poke`,
-`table`, `regions`, `map`, `offsets`, `watch`, `verbose`,
+`table`, `regions`, `map`, `offsets`, `watch`, `launch`, `monitored`,
+`kill <pid>`, `terminate <pid>`, `clear`, `verbose`,
 `help [command]`, `quit`.
 Every command accepts `-h` (usage) and `-v` (verbose output, including
 verbose errors as the command runs; `table -v` shows the underlying
@@ -164,10 +198,15 @@ disappear. The helper is shut down when you detach or exit.
 
 Elevation prompts never block the interface: the GUI performs the attach
 on a worker thread (the status bar shows the wait), and if no desktop
-authentication agent is running, ramona registers a `pkttyagent`
-fallback so the prompt appears on the terminal instead. The wait is
-capped at 2 minutes with an actionable error if the agent never answers
-("is a polkit authentication agent running in your session?").
+authentication agent answers, ramona registers a `pkttyagent`
+fallback so the prompt appears on the terminal instead (the fallback
+agent is registered before the request and its prompt output stays
+attached to the terminal — the `==== AUTHENTICATING ===` banner and
+password prompt must be visible for it to be usable). The wait is
+capped at 2 minutes, and if `pkexec` exits early its own error message
+(e.g. "no authentication agent found", "not authorized") is shown
+verbatim. Prefer launching your monitoring target with `launch` — child
+processes need no elevation at all.
 
 Authorization behavior: polkit's `auth_admin_keep` caches the grant per
 session, so repeated attaches usually do not re-prompt. For fully

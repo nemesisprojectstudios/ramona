@@ -86,6 +86,7 @@ fn main() {
         Some("poke") => cmd_poke(&rest[1..]),
         Some("table") => cmd_table(&rest[1..]),
         Some("regions") => cmd_regions(&rest[1..]),
+        Some("launch") => cmd_launch(&rest[1..]),
         Some("-C") | Some("--cli") | Some("cli") => cmd_cli(),
         _ => usage(),
     }
@@ -140,6 +141,9 @@ Usage:
                     live table of values at <count> addresses, like the GUI
   ramona regions <pid>
                     list the readable/writable memory ranges of the process
+  ramona launch <exe> [args...]
+                    start an executable as a child of ramona, attach to it,
+                    and open the interactive console (no elevation needed)
   ramona -C|--cli [flags]
                     interactive mode (list/attach/peek/poke/table/map/watch)
 
@@ -363,12 +367,55 @@ fn cmd_cli() {
         "ramona v{} interactive mode — type 'help' for commands, 'quit' to exit",
         env!("CARGO_PKG_VERSION")
     );
-    let mut state = CliState {
+    let state = CliState {
         proc: None,
+        attached_name: String::new(),
+        children: Vec::new(),
         map: None,
         settings: Settings::load(),
         verbose: false,
     };
+    cli_session(state);
+}
+
+/// `ramona launch <exe> [args...]`: starts an executable as a child of
+/// ramona, attaches to it, and drops into the interactive console. Child
+/// processes are ptrace-attachable without elevation.
+fn cmd_launch(args: &[String]) {
+    if args.is_empty() {
+        usage();
+    }
+    let child = match platform::launch(&args[0], &args[1..]) {
+        Ok(c) => c,
+        Err(e) => die(e),
+    };
+    let pid = child.id();
+    let name = ramona::app::child_name(pid, &args[0]);
+    let proc = platform::Process::open(pid).unwrap_or_else(|e| {
+        die(format!(
+            "launched pid {pid} ({name}) but attach failed: {e}"
+        ))
+    });
+    println!(
+        "launched {} as pid {pid} ({name}) — attached; type 'help' for commands",
+        args[0]
+    );
+    let state = CliState {
+        proc: Some(proc),
+        attached_name: name.clone(),
+        children: vec![ChildEntry {
+            pid,
+            name,
+            child: Some(child),
+        }],
+        map: None,
+        settings: Settings::load(),
+        verbose: false,
+    };
+    cli_session(state);
+}
+
+fn cli_session(mut state: CliState) {
     let mut history: Vec<String> = Vec::new();
     loop {
         let Some(line) = lineedit::read_line("[ramona]# ", &mut history) else {
@@ -380,8 +427,17 @@ fn cmd_cli() {
     }
 }
 
+/// A process ramona launched; kept so it can be reaped and signalled.
+struct ChildEntry {
+    pid: u32,
+    name: String,
+    child: Option<std::process::Child>,
+}
+
 struct CliState {
     proc: Option<platform::Process>,
+    attached_name: String,
+    children: Vec<ChildEntry>,
     map: Option<OffsetMap>,
     settings: Settings,
     verbose: bool,
@@ -445,8 +501,9 @@ impl CliState {
                 match &self.proc {
                     Some(p) => {
                         println!(
-                            "attached to pid {}{}",
+                            "attached to pid {} ({}){}",
                             p.pid(),
+                            self.attached_name,
                             if p.read_only() { " (read-only)" } else { "" }
                         )
                     }
@@ -507,8 +564,10 @@ impl CliState {
                     Ok(pid) => match platform::Process::open(pid) {
                         Ok(p) => {
                             let ro = p.read_only();
+                            let name =
+                                platform::process_name(pid).unwrap_or_else(|| "unknown".into());
                             println!(
-                                "attached to pid {pid}{}",
+                                "attached to pid {pid} ({name}){}",
                                 if ro { " (read-only)" } else { "" }
                             );
                             if verbose && ro {
@@ -517,6 +576,7 @@ impl CliState {
                                      poke will fail"
                                 );
                             }
+                            self.attached_name = name;
                             self.proc = Some(p);
                         }
                         Err(e) => println!("error: {e}"),
@@ -525,9 +585,95 @@ impl CliState {
                 },
                 _ => println!("usage: attach <pid>"),
             },
-            "detach" => {
-                self.proc = None;
-                println!("detached");
+            "detach" => match self.proc.take() {
+                Some(p) => {
+                    println!("detached from pid {} ({})", p.pid(), self.attached_name);
+                }
+                None => println!("not attached"),
+            },
+            "clear" => {
+                print!("\x1b[H\x1b[2J");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            "launch" => match args.as_slice() {
+                [path, rest @ ..] => {
+                    let child_args: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+                    match platform::launch(path, &child_args) {
+                        Ok(child) => {
+                            let pid = child.id();
+                            let name = ramona::app::child_name(pid, path);
+                            self.children.push(ChildEntry {
+                                pid,
+                                name: name.clone(),
+                                child: Some(child),
+                            });
+                            println!("launched {path} as pid {pid} ({name})");
+                            match platform::Process::open(pid) {
+                                Ok(p) => {
+                                    let ro = p.read_only();
+                                    println!(
+                                        "attached to pid {pid} ({name}){}",
+                                        if ro { " (read-only)" } else { "" }
+                                    );
+                                    self.attached_name = name;
+                                    self.proc = Some(p);
+                                }
+                                Err(e) => println!("error: attach failed: {e}"),
+                            }
+                        }
+                        Err(e) => println!("error: {e}"),
+                    }
+                }
+                _ => println!("usage: {}", cmd_usage("launch").unwrap_or_default()),
+            },
+            "monitored" => {
+                for c in self.children.iter_mut() {
+                    if let Some(child) = c.child.as_mut() {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            c.child = None;
+                        }
+                    }
+                }
+                match &self.proc {
+                    Some(p) => println!(
+                        "attached: pid {} ({}){}",
+                        p.pid(),
+                        self.attached_name,
+                        if p.read_only() { " (read-only)" } else { "" }
+                    ),
+                    None => println!("attached: none"),
+                }
+                if self.children.is_empty() {
+                    println!("launched: none");
+                } else {
+                    println!("launched (children of ramona):");
+                    println!("{:>7}  {:<24} STATE", "PID", "NAME");
+                    for c in &self.children {
+                        println!(
+                            "{:>7}  {:<24} {}",
+                            c.pid,
+                            c.name,
+                            if c.child.is_some() {
+                                "running"
+                            } else {
+                                "exited"
+                            }
+                        );
+                    }
+                }
+            }
+            "kill" | "terminate" => {
+                let graceful = cmd == "terminate";
+                match args.as_slice() {
+                    [pid] => match pid.parse::<u32>() {
+                        Ok(pid) => self.kill_cmd(pid, graceful),
+                        Err(_) => println!("error: invalid pid: {pid}"),
+                    },
+                    _ => println!(
+                        "usage: {}",
+                        cmd_usage(if graceful { "terminate" } else { "kill" }).unwrap_or_default()
+                    ),
+                }
             }
             "peek" => match (self.proc.as_ref(), args.len()) {
                 (Some(p), 1) => match self.resolve_target(args[0]) {
@@ -709,6 +855,41 @@ impl CliState {
         true
     }
 
+    /// Signals a process (SIGTERM when graceful, SIGKILL otherwise).
+    /// Safe mode blocks signaling root-owned/system processes. Killing
+    /// the attached process also detaches.
+    fn kill_cmd(&mut self, pid: u32, graceful: bool) {
+        let verb = if graceful { "terminated" } else { "killed" };
+        if self.settings.safe_mode {
+            if let Ok(procs) = platform::list_processes() {
+                if procs.iter().any(|p| p.pid == pid && p.privileged) {
+                    println!(
+                        "error: safe mode blocks signaling root-owned/system process {pid} \
+                         (disable safe mode first)"
+                    );
+                    return;
+                }
+            }
+        }
+        match platform::kill_process(pid, graceful) {
+            Ok(()) => {
+                if let Some(c) = self.children.iter_mut().find(|c| c.pid == pid) {
+                    if let Some(mut child) = c.child.take() {
+                        let _ = child.wait();
+                    }
+                }
+                if self.proc.as_ref().map(|p| p.pid()) == Some(pid) {
+                    self.proc = None;
+                    println!("{verb} pid {pid} ({}) — detached", self.attached_name);
+                    self.attached_name.clear();
+                } else {
+                    println!("{verb} pid {pid}");
+                }
+            }
+            Err(e) => println!("error: {e}"),
+        }
+    }
+
     /// Resolves a "Group::Field" offsetmap target to (offset, type).
     fn resolve_target(&self, target: &str) -> Result<(u64, ValType), String> {
         if let Some(map) = &self.map {
@@ -766,9 +947,10 @@ fn cli_help() {
   list [-v]        list visible processes (Settings filters apply; -v adds
                    ppid and a [root-owned] marker, and counts hidden ones)
   attach <pid> [-v]
-                   attach to a process; polkit elevation happens
-                   automatically when ptrace permissions are missing
-  detach           release the attached process
+                   attach to a process (its name is shown after the PID);
+                   polkit elevation happens automatically when ptrace
+                   permissions are missing
+  detach           release the attached process (names what was detached)
   status [-v]      attachment state, loaded offsetmap, and with -v the
                    active settings values
   peek <addr> <type> [-v]
@@ -793,6 +975,14 @@ fn cli_help() {
                    poll an address until ctrl+C (seconds, default 1)
   watch <target> [interval]
                    poll a \"Group::Field\" entry
+  launch <exe> [args...]
+                   start an executable as a child of ramona and attach to
+                   it (children are attachable without polkit elevation)
+  monitored        list the attached process and ramona's launched children
+  kill <pid>       force-kill a process (SIGKILL); safe mode blocks
+                   root-owned/system targets
+  terminate <pid>  politely stop a process (SIGTERM)
+  clear            clear the terminal screen
   verbose          toggle verbose mode for all commands
   help [command]   this help, or usage for one command
   quit | exit      leave interactive mode (ctrl+D also works)
@@ -818,6 +1008,11 @@ fn cmd_usage(cmd: &str) -> Option<&'static str> {
         "offsets" => Some("offsets [filter]"),
         "regions" => Some("regions [pid]"),
         "watch" => Some("watch <addr> <type> [interval]  |  watch <Group::Field> [interval]"),
+        "launch" => Some("launch <executable> [args...]"),
+        "monitored" => Some("monitored"),
+        "kill" => Some("kill <pid>"),
+        "terminate" => Some("terminate <pid>"),
+        "clear" => Some("clear"),
         "verbose" => Some("verbose"),
         "help" => Some("help [command]"),
         "quit" | "exit" => Some("quit | exit"),
@@ -908,6 +1103,8 @@ mod tests {
     fn cli_state_basic_commands() {
         let mut st = CliState {
             proc: None,
+            attached_name: String::new(),
+            children: Vec::new(),
             map: None,
             settings: Settings::default(),
             verbose: false,
@@ -928,6 +1125,13 @@ mod tests {
         assert!(st.exec("offsets"));
         assert!(st.exec("verbose"));
         assert!(st.exec("list -h"));
+        assert!(st.exec("clear"));
+        assert!(st.exec("monitored"));
+        assert!(st.exec("monitored -v"));
+        assert!(st.exec("launch -h"));
+        assert!(st.exec("kill -h"));
+        assert!(st.exec("terminate -h"));
+        assert!(st.exec("kill abc"));
         assert!(!st.exec("exit"));
         assert!(!st.exec("quit"));
     }
@@ -950,6 +1154,8 @@ mod tests {
     fn resolve_target_needs_map() {
         let st = CliState {
             proc: None,
+            attached_name: String::new(),
+            children: Vec::new(),
             map: None,
             settings: Settings::default(),
             verbose: false,

@@ -51,20 +51,47 @@ mod tests {
         assert_eq!(column_count(781.0), 3);
         assert_eq!(column_count(10_000.0), 38);
     }
+
+    #[test]
+    fn browser_pages() {
+        assert_eq!(max_page(0), 0);
+        assert_eq!(max_page(1), 0);
+        assert_eq!(max_page(BROWSER_ROWS), 0);
+        assert_eq!(max_page(BROWSER_ROWS + 1), 1);
+        assert_eq!(max_page(2 * BROWSER_ROWS), 1);
+    }
+
+    #[test]
+    fn verbs_are_capped() {
+        assert_eq!(verb_cap("kill"), "Kill");
+        assert_eq!(verb_cap("terminate"), "Terminate");
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(512), "512");
+        assert_eq!(human_size(8192), "8.0K");
+        assert_eq!(human_size(536870912), "512.0M");
+        assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0G");
+    }
 }
 
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::offsetmap::{self, OffsetMap};
-use crate::platform::{self, Process, ProcessInfo};
+use crate::platform::{self, MemRegion, Process, ProcessInfo};
 use crate::settings::Settings;
 use crate::value::{self, ValType};
 
 const BTN: [f32; 2] = [96.0, 24.0];
 const BTN_SMALL: [f32; 2] = [64.0, 24.0];
 const BTN_TAB: [f32; 2] = [130.0, 28.0];
+
+/// Addresses listed per page in the range browser popup.
+const BROWSER_ROWS: u64 = 128;
 
 pub fn run() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
@@ -80,8 +107,36 @@ pub fn run() -> Result<(), eframe::Error> {
 enum Tab {
     Process,
     Memory,
+    Monitored,
     Offsetmaps,
     Settings,
+}
+
+/// A process ramona launched itself; kept so it can be reaped and
+/// killed/terminated from the Monitored tab.
+struct ChildProc {
+    pid: u32,
+    name: String,
+    child: Option<Child>,
+}
+
+/// The open range browser popup: one memory range listed address by
+/// address, interpreted (and strided) as the selected type.
+struct Browser {
+    region: MemRegion,
+    vtype: ValType,
+    page: u64,
+    values: Vec<String>,
+    edits: Vec<String>,
+    jump: String,
+}
+
+/// Pending kill/terminate confirmation from the Monitored tab.
+#[derive(Clone)]
+struct Confirm {
+    pid: u32,
+    name: String,
+    hard: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +172,13 @@ struct App {
     active_map: Option<OffsetMap>,
     load_path: String,
     map_filter: String,
+    regions: Vec<MemRegion>,
+    region_filter: String,
+    children: Vec<ChildProc>,
+    browser: Option<Browser>,
+    confirm: Option<Confirm>,
+    launch_path: String,
+    launch_args: String,
     auto_refresh: bool,
     interval: f32,
     last_poll: Instant,
@@ -212,6 +274,7 @@ impl App {
                     self.attached_name,
                     if ro { " [read-only]" } else { "" }
                 ));
+                self.refresh_regions();
             }
             Ok(Err(e)) => {
                 let pid = pending.pid;
@@ -240,7 +303,82 @@ impl App {
         self.process = None;
         self.pending = None;
         self.attached_name.clear();
+        self.browser = None;
         self.set_status("detached");
+    }
+
+    /// Launches an executable as a child of ramona and attaches to it.
+    /// Children are ptrace-attachable without elevation, which is the
+    /// point: no polkit round trip and no manual PID hunting.
+    fn launch_and_attach(&mut self) {
+        let path = self.launch_path.trim().to_string();
+        if path.is_empty() {
+            self.set_status("error: executable path is empty");
+            return;
+        }
+        let args: Vec<String> = self
+            .launch_args
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        match platform::launch(&path, &args) {
+            Ok(child) => {
+                let pid = child.id();
+                let name = child_name(pid, &path);
+                self.children.push(ChildProc {
+                    pid,
+                    name: name.clone(),
+                    child: Some(child),
+                });
+                self.set_status(format!("launched {path} as pid {pid} ({name})"));
+                self.attach(pid);
+            }
+            Err(e) => self.set_status(format!("error: {e}")),
+        }
+    }
+
+    fn refresh_regions(&mut self) {
+        let Some(p) = &self.process else {
+            self.set_status("not attached");
+            return;
+        };
+        match platform::memory_regions(p.pid()) {
+            Ok(regions) => {
+                self.regions = platform::merge_regions(&regions);
+                let n = self.regions.len();
+                self.set_status(format!("{n} memory ranges"));
+            }
+            Err(e) => self.set_status(format!("error: {e}")),
+        }
+    }
+
+    /// Kill/terminate from the Monitored tab: asks for confirmation
+    /// first via `confirm`.
+    fn request_kill(&mut self, pid: u32, name: String, hard: bool) {
+        self.confirm = Some(Confirm { pid, name, hard });
+    }
+
+    fn kill_confirmed(&mut self, c: Confirm) {
+        let verb = if c.hard { "killed" } else { "terminated" };
+        match platform::kill_process(c.pid, !c.hard) {
+            Ok(()) => {
+                if let Some(k) = self.children.iter_mut().find(|k| k.pid == c.pid) {
+                    if let Some(mut child) = k.child.take() {
+                        let _ = child.wait();
+                    }
+                }
+                if self.process.as_ref().map(|p| p.pid()) == Some(c.pid) {
+                    self.process = None;
+                    self.browser = None;
+                    self.attached_name.clear();
+                    self.set_status(format!("{verb} pid {} ({}) — detached", c.pid, c.name));
+                } else {
+                    self.set_status(format!("{verb} pid {} ({})", c.pid, c.name));
+                }
+            }
+            Err(e) => self.set_status(format!("error: {e}")),
+        }
+        self.confirm = None;
     }
 
     fn activate_map(&mut self, mut map: OffsetMap) {
@@ -335,6 +473,206 @@ impl App {
                 self.entries.len()
             ));
         }
+        if self.browser.is_some() {
+            self.refresh_browser();
+        }
+    }
+
+    /// Refills the visible page of the range browser. Only the shown page
+    /// is read: a region can hold billions of addresses.
+    fn refresh_browser(&mut self) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        let Some(process) = self.process.as_ref() else {
+            self.browser = None;
+            return;
+        };
+        let size = browser.vtype.size() as u64;
+        let total = browser.region.end.saturating_sub(browser.region.start) / size;
+        let max = max_page(total);
+        if browser.page > max {
+            browser.page = max;
+        }
+        browser.values.clear();
+        for i in 0..BROWSER_ROWS {
+            let addr = browser.region.start + browser.page * BROWSER_ROWS * size + i * size;
+            let v = if addr + size > browser.region.end {
+                String::new()
+            } else {
+                let mut buf = [0u8; 8];
+                match process.read(addr, &mut buf[..size as usize]) {
+                    Ok(()) => value::format(browser.vtype, &buf),
+                    Err(_) => "unreadable".to_string(),
+                }
+            };
+            browser.values.push(v);
+        }
+        while browser.edits.len() < BROWSER_ROWS as usize {
+            browser.edits.push(String::new());
+        }
+    }
+
+    fn open_browser(&mut self, region: MemRegion) {
+        self.browser = Some(Browser {
+            region,
+            vtype: ValType::U32,
+            page: 0,
+            values: Vec::new(),
+            edits: Vec::new(),
+            jump: String::new(),
+        });
+        self.refresh_browser();
+    }
+
+    /// The range browser popup: type dropdown (stride + interpretation),
+    /// page navigation, and a freely editable value per address.
+    fn browser_window(&mut self, ctx: &egui::Context) {
+        if self.process.is_none() {
+            self.browser = None;
+            return;
+        }
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        let process = self.process.as_ref().unwrap();
+        let region = browser.region.clone();
+        let size = browser.vtype.size() as u64;
+        let total = region.end.saturating_sub(region.start) / size;
+        let max = max_page(total);
+        let title = format!(
+            "{}  {:#x} – {:#x}",
+            if region.name.is_empty() {
+                "[anon]"
+            } else {
+                &region.name
+            },
+            region.start,
+            region.end
+        );
+        let mut open = true;
+        let mut vtype = browser.vtype;
+        let mut page = browser.page;
+        let mut refresh = false;
+        let mut msg: Option<String> = None;
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Type:");
+                    let combo = egui::ComboBox::from_id_salt("browser_type")
+                        .width(70.0)
+                        .selected_text(vtype.name())
+                        .show_ui(ui, |ui| {
+                            for t in ValType::ALL {
+                                ui.selectable_value(&mut vtype, t, t.name());
+                            }
+                        });
+                    if combo.response.changed() {
+                        page = 0;
+                    }
+                    ui.separator();
+                    if ui
+                        .add_sized(BTN_SMALL, egui::Button::new("< Prev"))
+                        .clicked()
+                        && page > 0
+                    {
+                        page -= 1;
+                    }
+                    ui.label(format!("page {} / {}", page + 1, max + 1));
+                    if ui
+                        .add_sized(BTN_SMALL, egui::Button::new("Next >"))
+                        .clicked()
+                        && page < max
+                    {
+                        page += 1;
+                    }
+                    ui.separator();
+                    ui.add_sized(
+                        [130.0, BTN[1]],
+                        egui::TextEdit::singleline(&mut browser.jump).hint_text("go to address"),
+                    );
+                    if ui.add_sized(BTN_SMALL, egui::Button::new("Go")).clicked() {
+                        if let Ok(addr) = value::parse_addr(&browser.jump) {
+                            if addr >= region.start && addr < region.end {
+                                page = (addr - region.start) / size / BROWSER_ROWS;
+                            } else {
+                                msg = Some(format!("error: {addr:#x} is outside this range"));
+                            }
+                        } else {
+                            msg = Some("error: invalid address".to_string());
+                        }
+                    }
+                    if Self::button(ui, "Refresh").clicked() {
+                        refresh = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("browser_rows")
+                    .max_height(ui.available_height() - 8.0)
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new("browser_grid")
+                            .striped(true)
+                            .min_col_width(60.0)
+                            .show(ui, |ui| {
+                                ui.strong("Address");
+                                ui.strong("Value");
+                                ui.strong("Edit");
+                                ui.strong("");
+                                ui.end_row();
+                                for i in 0..BROWSER_ROWS as usize {
+                                    let addr =
+                                        region.start + page * BROWSER_ROWS * size + i as u64 * size;
+                                    if addr + size > region.end {
+                                        break;
+                                    }
+                                    ui.label(format!("{addr:#x}"));
+                                    ui.label(
+                                        egui::RichText::new(
+                                            browser.values.get(i).map(String::as_str).unwrap_or(""),
+                                        )
+                                        .monospace(),
+                                    );
+                                    ui.add_sized(
+                                        [150.0, BTN[1]],
+                                        egui::TextEdit::singleline(&mut browser.edits[i]),
+                                    );
+                                    if Self::button_small(ui, "Set").clicked() {
+                                        msg = match value::parse(browser.vtype, &browser.edits[i]) {
+                                            Ok(bytes) => {
+                                                match process
+                                                    .write(addr, &bytes[..browser.vtype.size()])
+                                                {
+                                                    Ok(()) => Some(format!(
+                                                        "wrote {} to {addr:#x}",
+                                                        browser.edits[i].trim()
+                                                    )),
+                                                    Err(e) => Some(format!("error: {e}")),
+                                                }
+                                            }
+                                            Err(e) => Some(format!("error: {e}")),
+                                        };
+                                        refresh = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+        if vtype != browser.vtype || page != browser.page || refresh {
+            browser.vtype = vtype;
+            browser.page = page;
+            self.refresh_browser();
+        }
+        if let Some(m) = msg {
+            self.set_status(m);
+        }
+        if !open {
+            self.browser = None;
+        }
     }
 
     fn write_entry(&mut self, idx: usize) {
@@ -376,6 +714,13 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_attach();
+        for c in &mut self.children {
+            if let Some(child) = c.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    c.child = None;
+                }
+            }
+        }
         if self.auto_refresh
             && self.process.is_some()
             && self.last_poll.elapsed().as_secs_f32() >= self.interval
@@ -489,6 +834,28 @@ impl App {
                 }
             }
         });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.strong("Launch process and attach");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [280.0, BTN[1]],
+                egui::TextEdit::singleline(&mut self.launch_path)
+                    .hint_text("executable path (searched on PATH)"),
+            );
+            ui.add_sized(
+                [180.0, BTN[1]],
+                egui::TextEdit::singleline(&mut self.launch_args).hint_text("arguments…"),
+            );
+            if Self::button(ui, "Launch").clicked() {
+                self.launch_and_attach();
+            }
+        });
+        ui.weak(
+            "Launched processes are children of ramona — attachable without \
+             elevation, and manageable on the Monitored tab.",
+        );
     }
 
     fn memory_tab(&mut self, ui: &mut egui::Ui) {
@@ -568,6 +935,8 @@ impl App {
 
         let base = self.base();
         let filter_lc = self.map_filter.to_lowercase();
+        let region_lc = self.region_filter.to_lowercase();
+        let regions = self.regions.clone();
         let rows: Vec<usize> = self
             .entries
             .iter()
@@ -624,7 +993,184 @@ impl App {
                             ui.end_row();
                         }
                     });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("Memory ranges");
+                    ui.weak(format!("({} named ranges)", regions.len()));
+                    ui.add_sized(
+                        [180.0, BTN[1]],
+                        egui::TextEdit::singleline(&mut self.region_filter)
+                            .hint_text("filter by name"),
+                    );
+                    if Self::button(ui, "Rescan").clicked() {
+                        self.refresh_regions();
+                    }
+                });
+                ui.weak(
+                    "Click Browse to list the addresses inside a range and edit \
+                     their live values (like the table command).",
+                );
+                egui::Grid::new("ranges_grid")
+                    .striped(true)
+                    .min_col_width(60.0)
+                    .show(ui, |ui| {
+                        ui.strong("Name");
+                        ui.strong("Range");
+                        ui.strong("Size");
+                        ui.strong("RWX");
+                        ui.strong("");
+                        ui.end_row();
+                        for r in &regions {
+                            if !region_lc.is_empty()
+                                && !r.name.to_lowercase().contains(&region_lc)
+                                && !format!("{:#x}", r.start).contains(&region_lc)
+                            {
+                                continue;
+                            }
+                            ui.label(if r.name.is_empty() {
+                                "[anon]".to_string()
+                            } else {
+                                r.name.clone()
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:#x} \u{2013} {:#x}",
+                                    r.start, r.end
+                                ))
+                                .monospace(),
+                            );
+                            ui.label(human_size(r.end - r.start));
+                            ui.label(&r.perms);
+                            if Self::button_small(ui, "Browse").clicked() {
+                                self.open_browser(r.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
             });
+    }
+
+    fn monitored_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.strong("Attached process");
+        ui.add_space(2.0);
+        let attached = self.process.as_ref().map(|p| (p.pid(), p.read_only()));
+        match attached {
+            Some((pid, ro)) => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("pid {} ({})", pid, self.attached_name));
+                    if ro {
+                        ui.weak("[read-only]");
+                    }
+                    if Self::button(ui, "Detach").clicked() {
+                        self.detach();
+                    }
+                });
+            }
+            None => {
+                ui.label("not attached");
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.strong("Launched processes (owned by ramona)");
+        ui.add_space(2.0);
+        if self.children.is_empty() {
+            ui.label(
+                "None — use Launch on the Processes tab or 'launch' in the CLI \
+                 to start a process under ramona's control.",
+            );
+        }
+        egui::Grid::new("children_grid")
+            .striped(true)
+            .min_col_width(60.0)
+            .show(ui, |ui| {
+                ui.strong("PID");
+                ui.strong("Name");
+                ui.strong("State");
+                ui.strong("");
+                ui.end_row();
+                let rows: Vec<(u32, String, bool)> = self
+                    .children
+                    .iter()
+                    .map(|c| (c.pid, c.name.clone(), c.child.is_some()))
+                    .collect();
+                for (pid, name, running) in &rows {
+                    ui.label(pid.to_string());
+                    ui.label(name);
+                    ui.label(if *running { "running" } else { "exited" });
+                    if *running {
+                        if Self::button_small(ui, "Attach").clicked()
+                            && !self.process.as_ref().is_some_and(|p| p.pid() == *pid)
+                        {
+                            self.attach(*pid);
+                        }
+                        if Self::button_small(ui, "Terminate").clicked() {
+                            self.request_kill(*pid, name.clone(), false);
+                        }
+                        if Self::button_small(ui, "Kill").clicked() {
+                            self.request_kill(*pid, name.clone(), true);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.strong("Launch process and attach");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [280.0, BTN[1]],
+                egui::TextEdit::singleline(&mut self.launch_path)
+                    .hint_text("executable path (searched on PATH)"),
+            );
+            ui.add_sized(
+                [180.0, BTN[1]],
+                egui::TextEdit::singleline(&mut self.launch_args).hint_text("arguments…"),
+            );
+            if Self::button(ui, "Launch").clicked() {
+                self.launch_and_attach();
+            }
+        });
+    }
+
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm.clone() else {
+            return;
+        };
+        let (title, verb) = if c.hard {
+            ("Kill process", "kill")
+        } else {
+            ("Terminate process", "terminate")
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} pid {} ({})? This cannot be undone.",
+                    verb_cap(verb),
+                    c.pid,
+                    c.name
+                ));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if Self::button(ui, "Cancel").clicked() {
+                        self.confirm = None;
+                    }
+                    if Self::button(ui, &verb_cap(verb)).clicked() {
+                        self.kill_confirmed(c);
+                    }
+                });
+            });
+        if !open {
+            self.confirm = None;
+        }
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -740,6 +1286,13 @@ fn empty_state() -> App {
         active_map: None,
         load_path: String::new(),
         map_filter: String::new(),
+        regions: Vec::new(),
+        region_filter: String::new(),
+        children: Vec::new(),
+        browser: None,
+        confirm: None,
+        launch_path: String::new(),
+        launch_args: String::new(),
         auto_refresh: false,
         interval: 0.5,
         last_poll: Instant::now(),
@@ -788,6 +1341,7 @@ impl eframe::App for App {
                 for (name, tab) in [
                     ("Processes", Tab::Process),
                     ("Memory", Tab::Memory),
+                    ("Monitored", Tab::Monitored),
                     ("Offsetmaps", Tab::Offsetmaps),
                     ("Settings", Tab::Settings),
                 ] {
@@ -813,8 +1367,52 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Process => self.process_tab(ui),
             Tab::Memory => self.memory_tab(ui),
+            Tab::Monitored => self.monitored_tab(ui),
             Tab::Offsetmaps => self.offsetmap_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
+        self.browser_window(ui.ctx());
+        self.confirm_window(ui.ctx());
+    }
+}
+
+/// Page count for the range browser: the last page holds the remainder
+/// rows when the range length is not an exact multiple of the page size.
+fn max_page(total_rows: u64) -> u64 {
+    total_rows.saturating_sub(1) / BROWSER_ROWS
+}
+
+/// Display name for a launched child: the live process name when it is
+/// still resolvable, otherwise the executable's file stem.
+pub fn child_name(pid: u32, path: &str) -> String {
+    platform::process_name(pid).unwrap_or_else(|| {
+        std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| pid.to_string())
+    })
+}
+
+/// "kill" -> "Kill" for confirmation dialogs.
+fn verb_cap(verb: &str) -> String {
+    let mut c = verb.to_string();
+    if let Some(first) = c.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    c
+}
+
+/// 8192 -> "8.0K", 536870912 -> "512.0M".
+fn human_size(bytes: u64) -> String {
+    const K: u64 = 1024;
+    let b = bytes as f64;
+    if bytes >= K * K * K {
+        format!("{:.1}G", b / ((K * K * K) as f64))
+    } else if bytes >= K * K {
+        format!("{:.1}M", b / ((K * K) as f64))
+    } else if bytes >= K {
+        format!("{:.1}K", b / (K as f64))
+    } else {
+        format!("{bytes}")
     }
 }
