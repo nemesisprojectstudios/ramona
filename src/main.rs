@@ -244,10 +244,31 @@ fn peek_print(
         println!("address {addr:#x} type {} ({} bytes)", t.name(), t.size());
     }
     let text = value::format(t, &buf);
-    println!("{text}");
-    let hex: Vec<String> = buf.iter().map(|b| format!("{b:02x}")).collect();
-    eprintln!("raw (LE): {}", hex.join(" "));
+    match value_hex(t, &buf) {
+        Some(hex) => println!("value ({}): {text} ({hex})", t.name()),
+        None => println!("value ({}): {text}", t.name()),
+    }
+    let raw: Vec<String> = buf.iter().map(|b| format!("{b:02x}")).collect();
+    eprintln!("raw (LE): {} (LSB first)", raw.join(" "));
     Ok(())
+}
+
+/// The numeric hex of an integer value (MSB first) — the form `conv`
+/// converts. Distinguishes it from the RAW (LE) column, whose bytes are
+/// in memory order (LSB first for little-endian targets).
+fn value_hex(t: ValType, bytes: &[u8]) -> Option<String> {
+    let u = |n: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b[..n].copy_from_slice(&bytes[..n]);
+        u64::from_le_bytes(b)
+    };
+    match t {
+        ValType::U8 | ValType::I8 => Some(format!("{:#04x}", bytes[0])),
+        ValType::U16 | ValType::I16 => Some(format!("{:#06x}", u(2) as u16)),
+        ValType::U32 | ValType::I32 => Some(format!("{:#010x}", u(4) as u32)),
+        ValType::U64 | ValType::I64 => Some(format!("{:#x}", u(8))),
+        _ => None,
+    }
 }
 
 fn cmd_poke(args: &[String]) {
@@ -489,7 +510,7 @@ fn print_table(proc: &platform::Process, args: &TableArgs, verbose: bool) -> Res
     }
     if !verbose {
         println!(
-            "edit with: ramona poke <pid> <addr> {} <value>",
+            "edit with: ramona poke <pid> <addr> {} -d <value>  (-h = raw LE bytes)",
             args.t.name()
         );
     }
@@ -1189,8 +1210,10 @@ fn cli_help() {
   poke <target> [-h|-d] <value>
                    write through a \"Group::Field\" name from the loaded map
   conv -f|-s|--from|--source bin|dec|hex <value>
-                   convert a number between bases: prints its decimal,
-                   hexadecimal and binary forms (unsigned 64-bit)
+                   convert a plain number between bases: prints its
+                   decimal, hexadecimal and binary forms (unsigned 64-bit;
+                   hex digits are MSB first — NOT the RAW (LE) memory byte
+                   order: a u16 value of 3884 is hex F2C but raw LE 2c 0f)
   table <addr> <type> <count> [stride] [-v]
                    live table of <count> addresses like the GUI memory tab;
                    -v shows the underlying error for unreadable addresses
@@ -1200,6 +1223,9 @@ fn cli_help() {
                    it, and target entries by \"Group::Field\"
   map              show the loaded map and the stored offsetmap names
   offsets [filter] list loaded map entries: name, offset, type
+  regions [pid]    list the memory ranges of the attached process (or of
+                   <pid>): start, end, size, permissions, backing file;
+                   the GUI Memory tab browses the same ranges
   watch <addr> <type> [interval]
                    poll an address until ctrl+C (seconds, default 1)
   watch <target> [interval]
@@ -1288,6 +1314,7 @@ fn watch_run(proc: &platform::Process, addr: u64, t: ValType, interval: f64) {
         "watching {addr:#x} ({}) every {interval:.1}s — ctrl+C to stop",
         t.name()
     );
+    println!("{:>14}  {:>20}  RAW (LE)", "ADDRESS", "VALUE");
     let mut buf = [0u8; 8];
     let size = t.size();
     let mut stop = false;
@@ -1339,6 +1366,18 @@ fn die(e: String) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_hex_matches_conv_for_integers() {
+        let bytes = 3884u16.to_le_bytes();
+        assert_eq!(value_hex(ValType::U16, &bytes).unwrap(), "0x0f2c");
+        let bytes = [0x2c, 0x0f, 0, 0];
+        assert_eq!(value_hex(ValType::U32, &bytes).unwrap(), "0x00000f2c");
+        let bytes = (-100i16).to_le_bytes();
+        assert_eq!(value_hex(ValType::I16, &bytes).unwrap(), "0xff9c");
+        assert_eq!(value_hex(ValType::F32, &98.5f32.to_le_bytes()), None);
+        assert_eq!(value_hex(ValType::Bool, &[1]), None);
+    }
 
     #[test]
     fn table_args_default_stride_is_type_size() {

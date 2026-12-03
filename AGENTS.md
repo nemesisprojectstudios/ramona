@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.4.1-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.4.2-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -76,7 +76,13 @@ src/
                       reaped via try_wait in poll()
   daemon.rs           daemon mode: loopback-only TCP (default 48765),
                       newline-delimited JSON protocol; serve(listener) is the
-                      testable core, run(port) binds + prints the listen line
+                      testable core, run(port) binds + prints the listen line.
+                      INVARIANT: every daemon/helper connection MUST set
+                      TCP_NODELAY and every message MUST be a single
+                      newline-terminated write on BOTH sides — Nagle plus a
+                      split payload/newline write stalls ~40 ms per round
+                      trip (delayed ACK), which froze the ranges browser on
+                      elevated attaches (5.6 s per 128-row refresh)
   settings.rs         user settings (exclude privileged / children, safe
                       mode), persisted in <config>/ramona/settings.json
   value.rs            scalar value types: parse, format, sizes (ValType),
@@ -136,7 +142,13 @@ src/
                       when it exits early; deadline 2 minutes with an agent
                       hint.
                       kill_process: SIGTERM/SIGKILL via hand-rolled kill(2).
-                      The daemon's peek reply
+                      Helper connections use configure_stream: TCP_NODELAY +
+                      5 s read/write timeouts (a stuck helper errors out
+                      instead of hanging the UI), and every request is one
+                      write. Helper peek/poke addresses travel as 0x-prefixed
+                      hex STRINGS — JSON numbers are f64 here and lose
+                      precision above 2^53 (kernel-space mappings like
+                      0xffffffffff600000 would silently round). The daemon's peek reply
                       "hex" field is RAW little-endian byte pairs without a
                       0x prefix ("0000c642"); decode_hex parses hex pairs,
                       never parse_addr (which would read it as decimal and

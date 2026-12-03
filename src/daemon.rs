@@ -57,6 +57,11 @@ struct DaemonState {
 pub fn serve(listener: TcpListener) {
     let mut state = DaemonState::default();
     for stream in listener.incoming().flatten() {
+        // Replies are small and newline-delimited; without TCP_NODELAY the
+        // second half of a split write sits in Nagle's buffer waiting for
+        // the client's delayed ACK (~40 ms per request/response pair —
+        // seconds for one browser page of elevated peek requests).
+        let _ = stream.set_nodelay(true);
         if !handle_connection(stream, &mut state) {
             break;
         }
@@ -77,11 +82,9 @@ fn handle_connection(mut stream: TcpStream, state: &mut DaemonState) -> bool {
             Ok(_) => {}
         }
         let (reply, shutdown) = dispatch(line.trim(), state);
-        let text = json::write(&reply);
-        if stream.write_all(text.as_bytes()).is_err()
-            || stream.write_all(b"\n").is_err()
-            || stream.flush().is_err()
-        {
+        let mut text = json::write(&reply);
+        text.push('\n');
+        if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {
             return true;
         }
         if shutdown {

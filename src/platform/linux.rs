@@ -210,28 +210,34 @@ impl RemoteMem {
     }
 
     /// Sends one request line and reads one reply line (JSON object).
+    /// One write per request: see `configure_stream` — splitting the
+    /// newline into its own write stalls the exchange on delayed ACKs.
     fn call(&self, req: &str) -> Result<String, String> {
         let mut stream = self.stream.borrow_mut();
+        let mut line = String::with_capacity(req.len() + 1);
+        line.push_str(req);
+        line.push('\n');
         stream
             .get_mut()
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.get_mut().write_all(b"\n"))
+            .write_all(line.as_bytes())
             .and_then(|_| stream.get_mut().flush())
-            .map_err(|e| format!("helper connection lost: {e}"))?;
-        let mut line = String::new();
+            .map_err(|e| format!("helper connection error: {e}"))?;
+        let mut reply = String::new();
         stream
-            .read_line(&mut line)
-            .map_err(|e| format!("helper connection lost: {e}"))?;
-        if line.is_empty() {
+            .read_line(&mut reply)
+            .map_err(|e| format!("helper connection error: {e}"))?;
+        if reply.is_empty() {
             return Err("helper closed the connection".to_string());
         }
-        Ok(line)
+        Ok(reply)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         let t = size_type(buf.len())?;
+        // Addresses travel as 0x-hex strings: JSON numbers (f64) lose
+        // precision above 2^53, which corrupts kernel-space mappings.
         let line = self.call(&format!(
-            "{{\"cmd\":\"peek\",\"addr\":{addr},\"type\":\"{t}\"}}"
+            "{{\"cmd\":\"peek\",\"addr\":\"{addr:#x}\",\"type\":\"{t}\"}}"
         ))?;
         let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
         let hex = reply
@@ -250,7 +256,7 @@ impl RemoteMem {
     fn write(&self, addr: u64, data: &[u8]) -> Result<(), String> {
         let t = size_type(data.len())?;
         let line = self.call(&format!(
-            "{{\"cmd\":\"poke\",\"addr\":{addr},\"type\":\"{t}\",\"value\":\"{}\"}}",
+            "{{\"cmd\":\"poke\",\"addr\":\"{addr:#x}\",\"type\":\"{t}\",\"value\":\"{}\"}}",
             encode_hex(data)
         ))?;
         let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
@@ -385,7 +391,10 @@ fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), S
             ));
         }
         match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => return Ok((child, stream)),
+            Ok(stream) => {
+                configure_stream(&stream);
+                return Ok((child, stream));
+            }
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -401,6 +410,16 @@ fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), S
             }
         }
     }
+}
+
+/// Loopback helper connections carry many small newline-delimited
+/// messages: disable Nagle (a split write would stall ~40 ms per
+/// roundtrip on delayed ACKs — seconds per browser page) and cap waits so
+/// a stuck helper surfaces as an error instead of freezing the GUI.
+fn configure_stream(stream: &std::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
 }
 
 fn stdin_is_tty() -> bool {

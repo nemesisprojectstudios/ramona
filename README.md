@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.4.1-alpha`
+`v0.4.2-alpha`
 
 ## Features
 
@@ -189,7 +189,10 @@ the `RAW (LE)` columns and the daemon's `hex` replies show — while
 `-d`/`--dec` reads a decimal number. Spaces inside the value are ignored
 (`16 22 4B A1` and `16224BA1` are the same value). `conv -f|--from|-s|
 --source bin|dec|hex <value>` converts a number between the three bases.
-Every command accepts `-h` (usage) and `-v` (verbose output, including
+`conv`'s hexadecimal is the plain MSB-first number — the same digits as the
+`value (type): N (0x..)` label `peek` prints — which is the reverse byte
+order of the `raw (LE): .. (LSB first)` line beneath it (peek shows both so
+the two views can be compared directly). Every command accepts `-h` (usage) and `-v` (verbose output, including
 verbose errors as the command runs; `table -v` shows the underlying
 error for unreadable addresses). Editing keys: up/down cycle history,
 left/right/home/end move the cursor, ctrl+left / ctrl+right (or

@@ -46,6 +46,9 @@ Request/response reference:
     -> {"ok":true,"value":"99.0","hex":"0000c642","type":"f32","addr":N}
    `target` resolves against the active map (base + offset, entry type);
    `addr` is a raw address (u64 by default unless `type` is given).
+   Always send addresses as 0x-prefixed hex **strings**: JSON numbers are
+   f64 in ramona's parser and lose precision above 2^53 (the `"addr":N`
+   echo in the reply is informational).
 
 {"cmd":"poke","target":"Humanoid::Health","value":"42C80000"}
 {"cmd":"poke","addr":"0x7ffc00000184","type":"f32","value":"100","fmt":"dec"}
@@ -66,6 +69,11 @@ Request/response reference:
 State is per-daemon: one attached process, one active map, one base
 address. Connections are handled sequentially; a client that sends
 `shutdown` ends the daemon.
+
+Transport note: the daemon sets `TCP_NODELAY` on every connection and
+writes each reply as a single newline-terminated write. Clients should do
+the same (one `send`/`write` per request) — Nagle's algorithm combined
+with a split payload/newline write stalls ~40 ms per round trip on Linux.
 
 A complete standard-library-only Python client lives at
 `examples/ramona_client.py` and is embedded in the README under

@@ -4,6 +4,50 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.2-alpha
+
+### Fixed
+
+- **Browsing memory ranges froze (then crashed) ramona on elevated
+  attaches**: every peek of the browser page went over the loopback helper
+  connection with Nagle's algorithm enabled, and both the helper requests
+  and the daemon replies were split into two TCP writes (payload +
+  newline). Nagle held each second write back until the delayed ACK
+  arrived, costing ~44 ms per round trip — a 128-row browser refresh took
+  5.6 s, and the auto-refresh made it permanent, appearing as a freeze
+  followed by a watchdog crash. Local (non-elevated) reads were unaffected
+  (51 µs each). Both sides now set `TCP_NODELAY` and send every message as
+  a single newline-terminated write; the same 128-round-trip sweep now
+  completes in ~7 ms. The helper connection also gained 5-second read and
+  write timeouts, so a stuck helper produces an error instead of hanging
+  the UI.
+- **Helper peek/poke lost precision above 2^53**: addresses travelled as
+  JSON numbers (f64 in ramona's in-house parser), which silently rounded
+  kernel-space mappings (e.g. `0xffffffffff600000`). Addresses on the
+  helper protocol are now sent as `0x`-prefixed hex strings. (The
+  interactive/CLI and daemon `peek`/`poke`/`regions` APIs already used hex
+  strings.)
+- `regions` was undocumented and missing from the interactive help; it is
+  now listed in `help` and covered in the README.
+
+### Changed
+
+- **Labeled peek output** — the previous bare number was ambiguous
+  against `conv`'s output (interpretation issue, not a flaw: `RAW (LE)` is
+  memory byte order, `conv` prints plain MSB-first numbers). `peek` now
+  prints
+
+  ```
+  value (u16): 3884 (0x0f2c)
+  raw (LE): 2c 0f (LSB first)
+  ```
+
+  — the `value` line's hexadecimal matches `conv -f dec 3884` digit for
+  digit, and the `raw (LE)` line shows the exact memory bytes. `watch`
+  gained a `ADDRESS / VALUE / RAW (LE)` header, the memory table's edit
+  hint now shows the `-d`/`-h` flag forms, and `conv`'s help notes that
+  its hex digits are MSB-first, not RAW (LE) byte order.
+
 ## v0.4.1-alpha
 
 ### Fixed
