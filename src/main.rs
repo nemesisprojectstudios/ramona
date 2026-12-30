@@ -7,6 +7,7 @@ use ramona::value::{self, ValType, ValueFmt};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut daemon = false;
+    let mut stdio = false;
     let mut cli = false;
     let mut port = ramona::daemon::DEFAULT_PORT;
     let mut flags = CliFlags::default();
@@ -22,6 +23,7 @@ fn main() {
         if let Some(long) = arg.strip_prefix("--") {
             match long {
                 "daemon" => daemon = true,
+                "stdio" => stdio = true,
                 "port" => {
                     port = it
                         .next()
@@ -69,6 +71,10 @@ fn main() {
     }
     if flags.any() {
         apply_flags(&flags);
+    }
+    if daemon && stdio {
+        ramona::daemon::serve_stdio();
+        return;
     }
     if daemon {
         if let Err(e) = ramona::daemon::run(port) {
@@ -161,7 +167,7 @@ Usage:
 
 Options:
   -C, --cli            interactive mode
-  -D, --daemon         daemon mode (--port N)
+  -D, --daemon         daemon mode (--port N, or --stdio for stdin/stdout)
   -S, --safe-mode      enable safe mode (locks process filters ON, saved)
   -r, --show-rootowned show root-owned/system processes (saved)
   -c, --hide-child     hide child processes (saved)

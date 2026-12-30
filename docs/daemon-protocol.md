@@ -58,6 +58,12 @@ Request/response reference:
    the byte sequence of peek's `"hex"` reply (`"42C80000"`); `"dec"
    reads a decimal number. Spaces inside `value` are ignored.
 
+{"cmd":"read","addr":"0x7ffc00000184","len":24}
+    -> {"ok":true,"hex":"0000c642..."}
+{"cmd":"write","addr":"0x7ffc00000184","hex":"0000c642"}
+    -> {"ok":true}
+   Raw bytes in memory order, any length (`read`: at most 1048576).
+
 {"cmd":"regions"}
     -> {"ok":true,"regions":[{"start":"0x562f85226000","end":"0x562f85228000",
         "perms":"r--p","name":"/usr/bin/sleep"}, ...]}
@@ -65,6 +71,12 @@ Request/response reference:
    hex **strings** because JSON numbers (f64) cannot hold full 64-bit
    addresses exactly; parse them like any other ramona address.
 ```
+
+`ramona --daemon --stdio` serves one client with the same protocol on
+stdin/stdout and exits when stdin closes. The polkit-elevated helper runs
+this way: a root process must not accept requests from a loopback port that
+any local user can connect to. Programs that use ramona as a library must
+route these two options to `daemon::serve_stdio()`.
 
 State is per-daemon: one attached process, one active map, one base
 address. Connections are handled sequentially; a client that sends

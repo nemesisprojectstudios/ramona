@@ -9,7 +9,7 @@ through user-supplied **offsetmaps**, so a raw number at offset `0x184` becomes
 
 ## Status
 
-`v0.4.2-alpha`
+`v0.4.3-alpha`
 
 ## Features
 
@@ -205,8 +205,9 @@ ctrl+D quits.
 Run ramona as your normal user — no `sudo` needed for the GUI or CLI. When a
 process refuses access (e.g. Yama ptrace_scope, root-owned targets), ramona
 asks your desktop's **polkit agent** and spawns a short-lived elevated
-helper: a root instance of itself in daemon mode on a loopback port. All
-reads and writes are served through that helper; ramona itself never gains
+helper: a root instance of itself in daemon mode (`--daemon --stdio`). All
+reads and writes are served through that helper over a private pipe, so no
+other local user or program can reach it; ramona itself never gains
 root, so the display/session problems of running GUIs under `sudo`
 disappear. The helper is shut down when you detach or exit.
 

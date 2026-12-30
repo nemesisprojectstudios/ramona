@@ -19,7 +19,7 @@ memory, and pairs raw memory values with names/IDs via user-supplied
 - **Push straight to `main`.** No pull requests, no feature branches.
   Commits should be small, focused, and pass CI.
 - **Versioning** (in `Cargo.toml`):
-  - Current line starts at `0.4.2-alpha`. Keep `CHANGELOG.md` in sync
+  - Current line starts at `0.4.3-alpha`. Keep `CHANGELOG.md` in sync
     with every release (add an entry before pushing the tag).
   - **Patch** (third number) bump: bug fixes and small corrections.
   - **Feature batch** (second number) bump: a new batch of features.
@@ -123,11 +123,12 @@ src/
                       Process is an enum: Local (/proc file) or Remote
                       (pkexec-elevated helper daemon); on EACCES from
                       /proc/<pid>/mem, RemoteMem::spawn launches
-                      `pkexec sh -c "exec <self> --daemon --port <free>"`
-                      (polkit agent dialog), attaches over the loopback JSON
-                      protocol and proxies peek/poke/regions via size-mapped
-                      scalar types (1/2/4/8 -> u8/u16/u32/u64); Drop shuts
-                      the helper down. pkttyagent is registered BEFORE the
+                      `pkexec <self> --daemon --stdio` (polkit agent dialog;
+                      never through a shell), attaches over the child's
+                      stdin/stdout with the daemon JSON protocol and proxies
+                      read/write/regions (raw bytes, 1 MiB per request); Drop
+                      closes the pipe, which ends the helper. INVARIANT: the
+                      root helper never listens on a port. pkttyagent is registered BEFORE the
                       first pkexec attempt (pkexec fails outright when no
                       agent is registered at ask time — a
                       register-after-failure scheme can never authenticate
@@ -142,10 +143,10 @@ src/
                       when it exits early; deadline 2 minutes with an agent
                       hint.
                       kill_process: SIGTERM/SIGKILL via hand-rolled kill(2).
-                      Helper connections use configure_stream: TCP_NODELAY +
-                      5 s read/write timeouts (a stuck helper errors out
-                      instead of hanging the UI), and every request is one
-                      write. Helper peek/poke addresses travel as 0x-prefixed
+                      Helper replies are awaited for at most 5 s (a stuck
+                      helper errors out instead of hanging the UI); after a
+                      failed exchange the link is dropped so replies cannot
+                      pair with the wrong request. Helper addresses travel as 0x-prefixed
                       hex STRINGS — JSON numbers are f64 here and lose
                       precision above 2^53 (kernel-space mappings like
                       0xffffffffff600000 would silently round). The daemon's peek reply

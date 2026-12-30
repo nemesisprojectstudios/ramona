@@ -222,6 +222,29 @@ pub fn format(t: ValType, bytes: &[u8]) -> String {
     }
 }
 
+/// Raw bytes as plain hex pairs, in memory order.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+/// Inverse of [`encode_hex`]; None for anything but complete hex pairs.
+pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [hi, lo] => Some(digit(*hi)? << 4 | digit(*lo)?),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +302,13 @@ mod tests {
         assert!(ValueFmt::from_flags(true, true).is_err());
         assert_eq!(ValueFmt::from_name("dec").unwrap(), ValueFmt::Dec);
         assert!(ValueFmt::from_name("bin").is_err());
+    }
+
+    #[test]
+    fn hex_pairs() {
+        assert_eq!(encode_hex(&[0xde, 0xad, 0x00]), "dead00");
+        assert_eq!(decode_hex("dead00"), Some(vec![0xde, 0xad, 0x00]));
+        assert!(decode_hex("0xdead").is_none());
+        assert!(decode_hex("dea").is_none());
     }
 }

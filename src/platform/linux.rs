@@ -3,17 +3,23 @@
 //! When a process cannot be opened because of ptrace permissions, ramona
 //! elevates through polkit: it spawns a second, root-owned instance of
 //! itself in daemon mode via `pkexec` (this triggers the polkit agent
-//! dialog) and serves reads/writes/regions through it, so the GUI/CLI
-//! stays unprivileged and no `sudo` is needed.
+//! dialog) and serves reads/writes/regions through it over the child's
+//! stdin/stdout, so the GUI/CLI stays unprivileged and no `sudo` is needed.
+//! Programs embedding this library must route `--daemon --stdio` to
+//! `daemon::serve_stdio`, because the helper is their own executable.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use super::{MemRegion, ProcessInfo};
+use crate::value;
 
 enum Backend {
     Local { mem: File },
@@ -128,11 +134,55 @@ impl Process {
     }
 }
 
+/// Largest transfer per helper request; bigger accesses are split.
+const HELPER_CHUNK: usize = 1 << 20;
+/// A stuck helper must surface as an error instead of freezing the GUI.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+const POLKIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// A root-owned ramona daemon (spawned via pkexec) serving this process's
-/// memory over the loopback JSON protocol.
+/// memory over the JSON protocol on its stdin/stdout. Private pipes rather
+/// than a loopback port: any local user could connect to a port and use the
+/// root helper.
 struct RemoteMem {
-    child: RefCell<Child>,
-    stream: RefCell<BufReader<std::net::TcpStream>>,
+    child: Option<RefCell<Child>>,
+    /// None once the exchange broke: a late reply must never be taken for
+    /// the answer to the next request.
+    link: RefCell<Option<Link>>,
+}
+
+struct Link {
+    requests: Box<dyn Write + Send>,
+    replies: Receiver<String>,
+}
+
+impl Link {
+    fn new(requests: impl Write + Send + 'static, replies: impl Read + Send + 'static) -> Link {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(replies).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Link {
+            requests: Box::new(requests),
+            replies: rx,
+        }
+    }
+
+    fn call(&mut self, req: &str, timeout: Duration) -> Result<crate::json::Json, String> {
+        self.requests
+            .write_all(format!("{req}\n").as_bytes())
+            .and_then(|_| self.requests.flush())
+            .map_err(|e| format!("helper connection error: {e}"))?;
+        let line = self.replies.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => "helper timed out".to_string(),
+            mpsc::RecvTimeoutError::Disconnected => "helper closed the connection".to_string(),
+        })?;
+        crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))
+    }
 }
 
 /// The session's terminal polkit agent, registered once and kept alive
@@ -170,11 +220,7 @@ fn ensure_tty_agent() -> bool {
 
 impl RemoteMem {
     fn spawn(pid: u32) -> Result<RemoteMem, String> {
-        let port = free_port()?;
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("cannot locate own binary: {e}"))?
-            .to_string_lossy()
-            .to_string();
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate own binary: {e}"))?;
         eprintln!(
             "ramona: waiting for polkit authorization for pid {pid} — \
              a dialog or terminal prompt should appear (up to 2 minutes)…"
@@ -187,7 +233,7 @@ impl RemoteMem {
         // sessions); when no desktop agent exists, the terminal prompt is
         // what makes authentication possible at all.
         let have_tty_agent = ensure_tty_agent();
-        let (child, stream) = pkexec_daemon(&exe, port).map_err(|e| {
+        let (child, link) = pkexec_daemon(&exe).map_err(|e| {
             if have_tty_agent {
                 e
             } else {
@@ -200,8 +246,8 @@ impl RemoteMem {
             }
         })?;
         let remote = RemoteMem {
-            child: RefCell::new(child),
-            stream: RefCell::new(BufReader::new(stream)),
+            child: Some(RefCell::new(child)),
+            link: RefCell::new(Some(link)),
         };
         remote
             .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
@@ -209,74 +255,64 @@ impl RemoteMem {
         Ok(remote)
     }
 
-    /// Sends one request line and reads one reply line (JSON object).
-    /// One write per request: see `configure_stream` — splitting the
-    /// newline into its own write stalls the exchange on delayed ACKs.
-    fn call(&self, req: &str) -> Result<String, String> {
-        let mut stream = self.stream.borrow_mut();
-        let mut line = String::with_capacity(req.len() + 1);
-        line.push_str(req);
-        line.push('\n');
-        stream
-            .get_mut()
-            .write_all(line.as_bytes())
-            .and_then(|_| stream.get_mut().flush())
-            .map_err(|e| format!("helper connection error: {e}"))?;
-        let mut reply = String::new();
-        stream
-            .read_line(&mut reply)
-            .map_err(|e| format!("helper connection error: {e}"))?;
-        if reply.is_empty() {
-            return Err("helper closed the connection".to_string());
-        }
-        Ok(reply)
-    }
-
-    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
-        let t = size_type(buf.len())?;
-        // Addresses travel as 0x-hex strings: JSON numbers (f64) lose
-        // precision above 2^53, which corrupts kernel-space mappings.
-        let line = self.call(&format!(
-            "{{\"cmd\":\"peek\",\"addr\":\"{addr:#x}\",\"type\":\"{t}\"}}"
-        ))?;
-        let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
-        let hex = reply
-            .get("hex")
-            .and_then(crate::json::Json::as_str)
-            .ok_or_else(|| {
-                reply
-                    .get("error")
-                    .and_then(crate::json::Json::as_str)
-                    .unwrap_or("helper returned no data")
-                    .to_string()
-            })?;
-        decode_hex(hex, buf)
-    }
-
-    fn write(&self, addr: u64, data: &[u8]) -> Result<(), String> {
-        let t = size_type(data.len())?;
-        let line = self.call(&format!(
-            "{{\"cmd\":\"poke\",\"addr\":\"{addr:#x}\",\"type\":\"{t}\",\"value\":\"{}\"}}",
-            encode_hex(data)
-        ))?;
-        let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
+    /// Sends one request line and returns the reply, or the helper's error.
+    fn call(&self, req: &str) -> Result<crate::json::Json, String> {
+        let mut link = self.link.borrow_mut();
+        let reply = link
+            .as_mut()
+            .ok_or("helper connection lost, attach again")?
+            .call(req, HELPER_TIMEOUT);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(e) => {
+                *link = None;
+                return Err(e);
+            }
+        };
         if reply.get("ok") == Some(&crate::json::Json::Bool(true)) {
-            Ok(())
+            Ok(reply)
         } else {
             Err(reply
                 .get("error")
                 .and_then(crate::json::Json::as_str)
-                .unwrap_or("helper write failed")
+                .unwrap_or("helper request failed")
                 .to_string())
         }
+    }
+
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
+        for (i, chunk) in buf.chunks_mut(HELPER_CHUNK).enumerate() {
+            // Addresses travel as 0x-hex strings: JSON numbers (f64) lose
+            // precision above 2^53, which corrupts kernel-space mappings.
+            let addr = addr + (i * HELPER_CHUNK) as u64;
+            let reply = self.call(&format!(
+                "{{\"cmd\":\"read\",\"addr\":\"{addr:#x}\",\"len\":{}}}",
+                chunk.len()
+            ))?;
+            let hex = reply
+                .get("hex")
+                .and_then(crate::json::Json::as_str)
+                .ok_or("helper returned no data")?;
+            decode_hex(hex, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write(&self, addr: u64, data: &[u8]) -> Result<(), String> {
+        for (i, chunk) in data.chunks(HELPER_CHUNK).enumerate() {
+            let addr = addr + (i * HELPER_CHUNK) as u64;
+            self.call(&format!(
+                "{{\"cmd\":\"write\",\"addr\":\"{addr:#x}\",\"hex\":\"{}\"}}",
+                value::encode_hex(chunk)
+            ))?;
+        }
+        Ok(())
     }
 
     /// Memory ranges of the target, served by the elevated helper (the
     /// unprivileged ramona process cannot read the maps file itself).
     fn regions(&self) -> Result<Vec<MemRegion>, String> {
-        let line = self.call("{\"cmd\":\"regions\"}")?;
-        let reply = crate::json::parse(line.trim()).map_err(|e| format!("helper: {e}"))?;
-        parse_regions_reply(&reply)
+        parse_regions_reply(&self.call("{\"cmd\":\"regions\"}")?)
     }
 }
 
@@ -327,13 +363,10 @@ fn parse_regions_reply(reply: &crate::json::Json) -> Result<Vec<MemRegion>, Stri
 
 impl Drop for RemoteMem {
     fn drop(&mut self) {
-        if let Ok(mut stream) = self.stream.try_borrow_mut() {
-            let req = "{\"cmd\":\"shutdown\"}\n";
-            let _ = stream.get_mut().write_all(req.as_bytes());
-            let _ = stream.get_mut().flush();
-        }
-        if let Ok(mut child) = self.child.try_borrow_mut() {
-            let _ = child.wait();
+        // Closing the helper's stdin ends it.
+        self.link.replace(None);
+        if let Some(child) = &self.child {
+            let _ = child.borrow_mut().wait();
         }
     }
 }
@@ -350,17 +383,14 @@ fn spawn_tty_agent() -> Result<Child, std::io::Error> {
 }
 
 /// One pkexec attempt: starts the elevated daemon and returns its child
-/// handle plus a connected stream once it is listening. Fails when pkexec
-/// exits first or the 2 minute polkit-dialog deadline passes.
-fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), String> {
+/// handle plus the link once it answers. Fails when pkexec exits first or
+/// the 2 minute polkit-dialog deadline passes.
+fn pkexec_daemon(exe: &Path) -> Result<(Child, Link), String> {
     let mut child = Command::new("pkexec")
-        .arg("sh")
-        .arg("-c")
-        .arg(format!(
-            "exec '{}' --daemon --port {port}",
-            shell_quote(exe)
-        ))
-        .stdout(Stdio::null())
+        .arg(exe)
+        .args(["--daemon", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
@@ -370,56 +400,29 @@ fn pkexec_daemon(exe: &str, port: u16) -> Result<(Child, std::net::TcpStream), S
                  must be running in your desktop session)"
             )
         })?;
-    let stderr = child.stderr.take();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        if let Some(status) = child.try_wait().ok().flatten() {
-            let why = stderr
-                .and_then(|mut s| {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
-                    Some(buf.trim().to_string())
-                })
-                .filter(|s| !s.is_empty())
-                .map(|s| format!(": {s}"))
-                .unwrap_or_default();
-            return Err(format!(
-                "polkit authorization ended early (exit status: {status}){why}. \
-                 Hint: an authentication agent must be running \
-                 (polkit-gnome, polkit-kde-agent, lxpolkit, …); from a \
-                 terminal ramona can prompt there instead."
-            ));
-        }
-        match std::net::TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => {
-                configure_stream(&stream);
-                return Ok((child, stream));
-            }
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "timed out waiting for the polkit authorization (2 minutes). \
-                     Hint: is a polkit authentication agent running in your \
-                     desktop session?"
-                        .to_string(),
-                );
-            }
-        }
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("pkexec started without pipes".to_string());
+    };
+    let mut link = Link::new(stdin, stdout);
+    let Err(e) = link.call("{\"cmd\":\"ping\"}", POLKIT_TIMEOUT) else {
+        return Ok((child, link));
+    };
+    let _ = child.kill();
+    let status = child
+        .wait()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|e| e.to_string());
+    let mut why = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut why);
     }
-}
-
-/// Loopback helper connections carry many small newline-delimited
-/// messages: disable Nagle (a split write would stall ~40 ms per
-/// roundtrip on delayed ACKs — seconds per browser page) and cap waits so
-/// a stuck helper surfaces as an error instead of freezing the GUI.
-fn configure_stream(stream: &std::net::TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    Err(format!(
+        "polkit authorization failed: {e} ({status}) {}. \
+         Hint: an authentication agent must be running \
+         (polkit-gnome, polkit-kde-agent, lxpolkit, …); from a \
+         terminal ramona can prompt there instead.",
+        why.trim()
+    ))
 }
 
 fn stdin_is_tty() -> bool {
@@ -429,45 +432,9 @@ fn stdin_is_tty() -> bool {
     unsafe { isatty(0) == 1 }
 }
 
-fn free_port() -> Result<u16, String> {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .map(|l| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string()))
-        .map_err(|e| format!("no free port: {e}"))?
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn size_type(size: usize) -> Result<&'static str, String> {
-    match size {
-        1 => Ok("u8"),
-        2 => Ok("u16"),
-        4 => Ok("u32"),
-        8 => Ok("u64"),
-        _ => Err(format!("unsupported access size {size}")),
-    }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    let value: u64 = bytes
-        .iter()
-        .rev()
-        .fold(0u64, |acc, &b| (acc << 8) | b as u64);
-    format!("0x{value:x}")
-}
-
-/// Decodes the daemon's `hex` reply: raw little-endian bytes as plain hex
-/// pairs (e.g. bytes 00 00 c6 42 -> "0000c642"). Not an address — parsing
-/// it with parse_addr would silently misread it as decimal.
 fn decode_hex(hex: &str, buf: &mut [u8]) -> Result<(), String> {
-    if hex.len() != buf.len() * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("bad hex payload from helper: {hex:?}"));
-    }
-    for (i, byte) in buf.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|e| format!("bad hex payload from helper: {e}"))?;
-    }
+    let bytes = value::decode_hex(hex).filter(|b| b.len() == buf.len());
+    buf.copy_from_slice(&bytes.ok_or("bad hex payload from helper")?);
     Ok(())
 }
 
@@ -656,22 +623,40 @@ pub fn list_processes() -> Result<Vec<ProcessInfo>, String> {
 mod tests {
     use super::*;
 
+    /// The elevated path without polkit: helper loop on one side of a pipe
+    /// pair, client on the other, accessing this process's own memory.
     #[test]
-    fn hex_roundtrip() {
-        let bytes = [0x78, 0x56, 0x34, 0x12, 0xbe, 0xba, 0xfe, 0xca];
-        let hex = encode_hex(&bytes);
-        assert_eq!(hex, "0xcafebabe12345678");
+    fn helper_reads_and_writes_any_length() {
+        let (requests_rx, requests_tx) = std::io::pipe().unwrap();
+        let (replies_rx, replies_tx) = std::io::pipe().unwrap();
+        let server = std::thread::spawn(move || crate::daemon::serve_pipe(requests_rx, replies_tx));
+        let remote = RemoteMem {
+            child: None,
+            link: RefCell::new(Some(Link::new(requests_tx, replies_rx))),
+        };
+        let attach = format!("{{\"cmd\":\"attach\",\"pid\":{}}}", std::process::id());
+        remote.call(&attach).unwrap();
 
-        let mut out = [0u8; 8];
-        decode_hex("78563412bebafeca", &mut out).unwrap();
-        assert_eq!(out, bytes);
+        let target = vec![0x5au8; HELPER_CHUNK + 24];
+        let addr = target.as_ptr() as u64;
+        let mut buf = vec![0u8; target.len()];
+        remote.read(addr, &mut buf).unwrap();
+        assert_eq!(buf, target);
 
-        let mut out = [0u8; 4];
-        decode_hex("deadbeef", &mut out).unwrap();
-        assert_eq!(out, [0xde, 0xad, 0xbe, 0xef]);
-        assert!(decode_hex("nope", &mut out).is_err());
-        assert!(decode_hex("0xdeadbeef", &mut out).is_err());
-        assert!(decode_hex("deadbee", &mut out).is_err());
+        // Byte order must survive for every size, not only 1/2/4/8.
+        for data in [&[1u8, 2, 3, 4][..], &[9, 8, 7][..], &[0x42; 24][..]] {
+            remote.write(addr, data).unwrap();
+            let mut back = vec![0u8; data.len()];
+            remote.read(addr, &mut back).unwrap();
+            assert_eq!(back, data);
+        }
+        assert!(!remote.regions().unwrap().is_empty());
+        // A refused request reports an error and leaves the link usable.
+        assert!(remote.read(8, &mut [0; 4]).is_err());
+        remote.read(addr, &mut [0; 4]).unwrap();
+
+        drop(remote);
+        server.join().unwrap();
     }
 
     #[test]
@@ -713,14 +698,5 @@ mod tests {
         assert_eq!(parse_regions_reply(&bad).unwrap_err(), "nope");
         let no_array = crate::json::parse("{\"ok\":true}").unwrap();
         assert!(parse_regions_reply(&no_array).is_err());
-    }
-
-    #[test]
-    fn quoting_and_sizes() {
-        assert_eq!(shell_quote("/opt/ramona"), "'/opt/ramona'");
-        assert_eq!(shell_quote("my'tool"), "'my'\\''tool'");
-        assert_eq!(size_type(1).unwrap(), "u8");
-        assert_eq!(size_type(8).unwrap(), "u64");
-        assert!(size_type(3).is_err());
     }
 }

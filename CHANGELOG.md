@@ -4,6 +4,30 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.3-alpha
+
+### Security
+
+- **The elevated helper was reachable by every local user**: it listened on
+  a loopback port without authentication, so any program could read and
+  write any process as root while ramona was attached. It now talks to
+  ramona over a private stdin/stdout pipe (`--daemon --stdio`).
+- **The helper was started through `sh -c` with broken quoting**: the
+  quotes cancelled out, so a path with spaces failed and one with shell
+  metacharacters ran as root. `pkexec` now gets the executable directly.
+
+### Fixed
+
+- **Elevated writes failed**: values were sent as `0x…` numbers while
+  `poke` expects raw little-endian bytes.
+- Elevated reads and writes work for any length, not only 1/2/4/8 bytes.
+- A late helper reply can no longer be taken for the answer to the next
+  request.
+
+### Added
+
+- Daemon commands `read {addr,len}` and `write {addr,hex}` for raw bytes.
+
 ## v0.4.2-alpha
 
 ### Fixed

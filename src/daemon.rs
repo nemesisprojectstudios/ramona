@@ -17,18 +17,24 @@
 //!                          -> write the value -> {"ok":true}; "fmt" is
 //!                             "hex" (default) for raw little-endian bytes
 //!                             ("16 22 4B A1") or "dec" for decimal
+//!   read {addr, len}          -> {"ok":true,"hex"}: raw bytes, len <= 1 MiB
+//!   write {addr, hex}         -> writes raw bytes of any length -> {"ok":true}
 //!   regions                   -> {"ok":true,"regions":[{"start","end",
 //!                                 "perms","name"}]} for the attached
 //!                                 process; start/end are 0x-hex strings
 //!                                 (JSON numbers cannot hold full 64-bit
 //!                                 addresses exactly)
 //!
+//! `--daemon --stdio` serves the same protocol on stdin/stdout until stdin
+//! closes; the polkit-elevated helper runs this way, because a root process
+//! must not take requests from whoever can reach a loopback port.
+//!
 //! `target` addresses an entry as "Group::Field" (offset + base, entry's
 //! type); `addr` is a raw address (decimal or 0x-prefixed, u64 by default
 //! unless `type` is given).
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 
 use crate::json::{self, Json};
 use crate::offsetmap::OffsetMap;
@@ -36,6 +42,9 @@ use crate::platform::{self, Process};
 use crate::value::{self, ValType};
 
 pub const DEFAULT_PORT: u16 = 48765;
+
+/// Largest `read` a client may request.
+const MAX_READ: u64 = 1 << 20;
 
 /// Binds 127.0.0.1:port and serves until a client sends `shutdown`.
 pub fn run(port: u16) -> Result<(), String> {
@@ -62,17 +71,27 @@ pub fn serve(listener: TcpListener) {
         // the client's delayed ACK (~40 ms per request/response pair —
         // seconds for one browser page of elevated peek requests).
         let _ = stream.set_nodelay(true);
-        if !handle_connection(stream, &mut state) {
+        let Ok(reader) = stream.try_clone() else {
+            continue;
+        };
+        if !handle_connection(reader, stream, &mut state) {
             break;
         }
     }
 }
 
+/// Serves one client over a pipe pair until it closes or sends `shutdown`.
+pub fn serve_pipe(reader: impl Read, writer: impl Write) {
+    handle_connection(reader, writer, &mut DaemonState::default());
+}
+
+/// `--daemon --stdio`: the elevated helper's mode.
+pub fn serve_stdio() {
+    serve_pipe(std::io::stdin(), std::io::stdout());
+}
+
 /// Returns false when the connection requested shutdown.
-fn handle_connection(mut stream: TcpStream, state: &mut DaemonState) -> bool {
-    let Ok(reader) = stream.try_clone() else {
-        return true;
-    };
+fn handle_connection(reader: impl Read, mut stream: impl Write, state: &mut DaemonState) -> bool {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
     loop {
@@ -219,6 +238,10 @@ fn dispatch(req: &str, state: &mut DaemonState) -> (Json, bool) {
         }
         "peek" => peek_poke(&root, state, false),
         "poke" => peek_poke(&root, state, true),
+        "read" | "write" => match raw_access(&root, state, cmd == "write") {
+            Ok(reply) => reply,
+            Err(e) => err(&e),
+        },
         "regions" => match state.process.as_ref() {
             Some(process) => match process.regions() {
                 Ok(regions) => ok(vec![("regions", regions_json(&regions))]),
@@ -247,6 +270,33 @@ fn regions_json(regions: &[platform::MemRegion]) -> Json {
             })
             .collect(),
     )
+}
+
+/// `read {addr, len}` / `write {addr, hex}`: raw bytes of any length.
+fn raw_access(req: &Json, state: &DaemonState, write: bool) -> Result<Json, String> {
+    let process = state.process.as_ref().ok_or("not attached to a process")?;
+    let addr = value::parse_addr(
+        req.get("addr")
+            .and_then(Json::as_str)
+            .ok_or("missing \"addr\" (0x-hex string)")?,
+    )?;
+    if write {
+        let data = req
+            .get("hex")
+            .and_then(Json::as_str)
+            .and_then(value::decode_hex)
+            .ok_or("write: missing or bad \"hex\"")?;
+        process.write(addr, &data)?;
+        return Ok(ok(vec![]));
+    }
+    let len = req
+        .get("len")
+        .and_then(Json::as_u64)
+        .filter(|n| *n <= MAX_READ)
+        .ok_or("read: \"len\" must be at most 1048576")?;
+    let mut buf = vec![0u8; len as usize];
+    process.read(addr, &mut buf)?;
+    Ok(ok(vec![("hex", json::s(&value::encode_hex(&buf)))]))
 }
 
 fn peek_poke(req: &Json, state: &mut DaemonState, write: bool) -> Json {
