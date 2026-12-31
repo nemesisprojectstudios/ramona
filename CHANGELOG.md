@@ -4,7 +4,13 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
-## Unreleased
+## v0.4.5-alpha
+
+### Fixed
+
+- **No password dialog after a system update**: when `polkitd` restarts, a
+  running desktop agent can stay up without being registered. It is now
+  restarted when polkit finds no agent, instead of only started.
 
 ### Changed
 

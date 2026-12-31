@@ -360,12 +360,12 @@ const NO_AGENT: &str = "No authentication agent found";
 const AGENT_SERVICES: [&str; 2] = ["hyprpolkitagent.service", "plasma-polkit-agent.service"];
 
 /// Starts the elevated helper. The running desktop agent is asked first, then
-/// an installed one is started, and only then the terminal is used: a text
+/// an installed one is (re)started, and only then the terminal is used: a text
 /// prompt behind a window goes unnoticed.
 fn authorize(exe: &Path) -> Result<(Child, Link), String> {
     let mut result = pkexec_daemon(exe);
     let no_agent = |r: &Result<_, String>| matches!(r, Err(e) if e.contains(NO_AGENT));
-    if no_agent(&result) && start_desktop_agent() {
+    if no_agent(&result) && restart_desktop_agent() {
         // The service counts as started before polkit knows the agent.
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(300));
@@ -381,10 +381,12 @@ fn authorize(exe: &Path) -> Result<(Child, Link), String> {
     result
 }
 
-fn start_desktop_agent() -> bool {
+/// Restarts rather than starts: an agent that was running when polkitd itself
+/// restarted (a system update does that) stays up without being registered.
+fn restart_desktop_agent() -> bool {
     AGENT_SERVICES.iter().any(|service| {
         Command::new("systemctl")
-            .args(["--user", "start", service])
+            .args(["--user", "restart", service])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
