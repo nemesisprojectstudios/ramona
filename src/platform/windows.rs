@@ -6,6 +6,10 @@ type Handle = isize;
 
 const INVALID_HANDLE_VALUE: Handle = -1;
 const TH32CS_SNAPPROCESS: u32 = 0x2;
+/// Modules of a process, 64-bit and 32-bit ones.
+const TH32CS_SNAPMODULES: u32 = 0x8 | 0x10;
+const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_BAD_LENGTH: i32 = 24;
 const PROCESS_ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x1000;
 
 #[repr(C)]
@@ -20,6 +24,20 @@ struct ProcessEntry32W {
     pc_pri_class_base: i32,
     dw_flags: u32,
     sz_exe_file: [u16; 260],
+}
+
+#[repr(C)]
+struct ModuleEntry32W {
+    dw_size: u32,
+    th32_module_id: u32,
+    th32_process_id: u32,
+    glblcnt_usage: u32,
+    proccnt_usage: u32,
+    mod_base_addr: usize,
+    mod_base_size: u32,
+    h_module: Handle,
+    sz_module: [u16; 256],
+    sz_exe_path: [u16; 260],
 }
 
 extern "system" {
@@ -42,6 +60,8 @@ extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
     fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
+    fn Module32FirstW(snapshot: Handle, entry: *mut ModuleEntry32W) -> i32;
+    fn Module32NextW(snapshot: Handle, entry: *mut ModuleEntry32W) -> i32;
     fn VirtualQueryEx(
         process: Handle,
         address: *const u8,
@@ -66,22 +86,70 @@ struct MemoryBasicInformation {
     alignment2: u32,
 }
 
-/// Committed memory ranges of a process, via VirtualQueryEx. Region names
-/// would need module-walking FFI and are left empty.
+/// Why OpenProcess failed; call it directly afterwards.
+fn open_error(pid: u32) -> String {
+    let e = std::io::Error::last_os_error();
+    let hint = if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        " (the target needs administrator rights or is protected)"
+    } else {
+        ""
+    };
+    format!("cannot open process {pid}: {e}{hint}")
+}
+
+/// Address range and path of every module of a process. Empty when Windows
+/// refuses the list: the regions then have no names.
+fn modules(pid: u32) -> Vec<(u64, u64, String)> {
+    let mut out = Vec::new();
+    // The list can change while Windows copies it; the documentation asks for
+    // another try then.
+    let snapshot = (0..10)
+        .map(|_| unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULES, pid) })
+        .find(|s| {
+            *s != INVALID_HANDLE_VALUE
+                || std::io::Error::last_os_error().raw_os_error() != Some(ERROR_BAD_LENGTH)
+        });
+    let Some(snapshot) = snapshot.filter(|s| *s != INVALID_HANDLE_VALUE) else {
+        return out;
+    };
+    let mut entry = ModuleEntry32W {
+        dw_size: std::mem::size_of::<ModuleEntry32W>() as u32,
+        th32_module_id: 0,
+        th32_process_id: 0,
+        glblcnt_usage: 0,
+        proccnt_usage: 0,
+        mod_base_addr: 0,
+        mod_base_size: 0,
+        h_module: 0,
+        sz_module: [0; 256],
+        sz_exe_path: [0; 260],
+    };
+    let mut more = unsafe { Module32FirstW(snapshot, &mut entry) };
+    while more != 0 {
+        let start = entry.mod_base_addr as u64;
+        let end = start + u64::from(entry.mod_base_size);
+        out.push((start, end, utf16_to_string(&entry.sz_exe_path)));
+        more = unsafe { Module32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    out
+}
+
+/// Committed memory ranges of a process, via VirtualQueryEx. Regions inside a
+/// module carry its path as their name, others have none.
 pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
     let handle = unsafe { OpenProcess(0x0400 | 0x0010, 0, pid) };
     if handle == 0 {
-        return Err(format!(
-            "OpenProcess({pid}) failed (target may need admin rights or is protected)"
-        ));
+        return Err(open_error(pid));
     }
-    let regions = regions_from_handle(handle);
+    let regions = regions_from_handle(handle, pid);
     unsafe { CloseHandle(handle) };
     Ok(regions)
 }
 
 /// VirtualQueryEx walk over an already-open process handle.
-fn regions_from_handle(handle: Handle) -> Vec<MemRegion> {
+fn regions_from_handle(handle: Handle, pid: u32) -> Vec<MemRegion> {
+    let modules = modules(pid);
     let mut regions = Vec::new();
     let mut address = 0usize;
     let mut mbi = MemoryBasicInformation {
@@ -108,11 +176,13 @@ fn regions_from_handle(handle: Handle) -> Vec<MemRegion> {
             break;
         }
         if mbi.state == MEM_COMMIT {
+            let start = mbi.base_address as u64;
+            let module = modules.iter().find(|(s, e, _)| (*s..*e).contains(&start));
             regions.push(MemRegion {
-                start: mbi.base_address as u64,
+                start,
                 end: mbi.base_address.wrapping_add(mbi.region_size) as u64,
                 perms: protect_perms(mbi.protect).to_string(),
-                name: String::new(),
+                name: module.map_or_else(String::new, |(_, _, path)| path.clone()),
             });
         }
         address = mbi.base_address.wrapping_add(mbi.region_size);
@@ -166,9 +236,7 @@ impl Process {
     pub fn open(pid: u32) -> Result<Process, String> {
         let handle = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
         if handle == 0 {
-            return Err(format!(
-                "OpenProcess({pid}) failed (target may need admin rights or is protected)"
-            ));
+            return Err(open_error(pid));
         }
         Ok(Process { pid, handle })
     }
@@ -223,7 +291,7 @@ impl Process {
     /// Committed memory ranges of the attached process, via the handle
     /// held at open time.
     pub fn regions(&self) -> Result<Vec<MemRegion>, String> {
-        Ok(regions_from_handle(self.handle))
+        Ok(regions_from_handle(self.handle, self.pid))
     }
 }
 

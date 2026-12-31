@@ -4,6 +4,15 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.6-alpha
+
+### Fixed
+
+- **Windows: memory regions had no names**: regions inside a module now carry
+  its path, as on Linux.
+- **Windows: a failed attach did not say why**: the message now holds the
+  system's own error.
+
 ## v0.4.5-alpha
 
 ### Fixed
