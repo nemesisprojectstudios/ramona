@@ -73,6 +73,14 @@ pub fn parse_addr(s: &str) -> Result<u64, String> {
     }
 }
 
+/// The exact OpenProcess access mask on Windows, decimal or 0x-prefixed.
+pub fn parse_right(s: &str) -> Result<u32, String> {
+    parse_addr(s)
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| format!("invalid access right: {s} (32-bit number, e.g. 0x1438)"))
+}
+
 fn parse_int<T: std::str::FromStr>(
     s: &str,
     radix_parse: fn(&str, u32) -> Result<T, T::Err>,

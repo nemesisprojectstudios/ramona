@@ -51,7 +51,9 @@ src/
                       monitored/kill). Short flags cluster in any order:
                       -C -D -S -r -c -V -h (long: --cli --daemon --safe-mode
                       --show-rootowned --hide-child --version --help); -S/-r/-c
-                      write the matching persisted Settings values. Every
+                      write the matching persisted Settings values. Behind a
+                      command that opens a process, -r is --right <mask> (the
+                      OpenProcess access rights, Windows only). Every
                       interactive command parses trailing -h/--help (usage
                       line) and -v/--verbose (verbose errors/output); watch
                       catches SIGINT so ctrl+C stops polling without killing

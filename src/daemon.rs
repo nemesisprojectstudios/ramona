@@ -151,13 +151,24 @@ fn dispatch(req: &str, state: &mut DaemonState) -> (Json, bool) {
             Err(e) => err(&e),
         },
         "attach" => match root.get("pid").and_then(Json::as_u64) {
-            Some(pid) if pid <= u32::MAX as u64 => match Process::open(pid as u32) {
-                Ok(p) => {
-                    state.process = Some(p);
-                    ok(vec![])
+            Some(pid) if pid <= u32::MAX as u64 => {
+                let right = match root.get("right") {
+                    None => Ok(None),
+                    Some(Json::Str(s)) => value::parse_right(s).map(Some),
+                    Some(n) => n
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .map(Some)
+                        .ok_or_else(|| "attach: invalid \"right\"".to_string()),
+                };
+                match right.and_then(|r| Process::open_with(pid as u32, r)) {
+                    Ok(p) => {
+                        state.process = Some(p);
+                        ok(vec![])
+                    }
+                    Err(e) => err(&e),
                 }
-                Err(e) => err(&e),
-            },
+            }
             _ => err("attach: missing \"pid\""),
         },
         "detach" => {

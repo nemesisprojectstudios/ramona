@@ -14,8 +14,15 @@ fn main() {
     let mut help = false;
     let mut version = false;
     let mut rest: Vec<String> = Vec::new();
+    let mut right: Option<u32> = None;
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
+        // Behind a command that opens a process, -r is --right.
+        if RIGHT_FLAGS.contains(&arg) && takes_right(&rest) {
+            let mask = it.next().unwrap_or_else(|| die(RIGHT_MISSING.to_string()));
+            right = Some(value::parse_right(mask).unwrap_or_else(|e| die(e)));
+            continue;
+        }
         if arg == "--" {
             rest.extend(it.by_ref().map(String::from));
             break;
@@ -36,6 +43,9 @@ fn main() {
                 "hide-child" => flags.hide_child = true,
                 "help" => help = true,
                 "version" => version = true,
+                "right" => {
+                    die("--right belongs behind peek, poke, table, regions or launch".to_string())
+                }
                 _ => die(format!("unknown option: {arg} (see ramona -h)")),
             }
         } else if arg.len() > 1 && arg.starts_with('-') {
@@ -95,15 +105,39 @@ fn main() {
             }
         }
         Some("list") => cmd_list(),
-        Some("peek") => cmd_peek(&rest[1..]),
+        Some("peek") => cmd_peek(&rest[1..], right),
         Some("poke") => cmd_poke(&rest[1..]),
         Some("conv") => cmd_conv(&rest[1..]),
-        Some("table") => cmd_table(&rest[1..]),
-        Some("regions") => cmd_regions(&rest[1..]),
-        Some("launch") => cmd_launch(&rest[1..]),
+        Some("table") => cmd_table(&rest[1..], right),
+        Some("regions") => cmd_regions(&rest[1..], right),
+        Some("launch") => cmd_launch(&rest[1..], right),
         Some("-C") | Some("--cli") | Some("cli") => cmd_cli(),
         _ => usage(),
     }
+}
+
+const RIGHT_FLAGS: [&str; 2] = ["-r", "--right"];
+const RIGHT_MISSING: &str = "-r/--right needs a value, e.g. 0x1438";
+
+/// Whether -r may follow. `launch` takes it before the program only: later
+/// flags are not about opening. `poke` parses its own flags.
+fn takes_right(rest: &[String]) -> bool {
+    match rest.first().map(String::as_str) {
+        Some("peek" | "table" | "regions") => true,
+        Some("launch") => rest.len() == 1,
+        _ => false,
+    }
+}
+
+/// Removes `-r <mask>` from the arguments and returns the mask.
+fn take_right<T: AsRef<str>>(args: &mut Vec<T>) -> Result<Option<u32>, String> {
+    let Some(at) = args.iter().position(|a| RIGHT_FLAGS.contains(&a.as_ref())) else {
+        return Ok(None);
+    };
+    let mask = args.get(at + 1).ok_or(RIGHT_MISSING)?;
+    let right = value::parse_right(mask.as_ref())?;
+    args.drain(at..at + 2);
+    Ok(Some(right))
 }
 
 #[derive(Default)]
@@ -175,6 +209,10 @@ Options:
   -h, --help           this help
 Short flags combine in any order, e.g. -CS, -Crc, -CD.
 
+Windows only, behind peek, poke, table, regions, and before the program of launch:
+  -r, --right <mask>   ask OpenProcess for exactly these access rights
+                       (default 0x1438)
+
 Types: {}
 Addresses accept decimal or 0x-prefixed hexadecimal.
 Offsetmaps come from the offsets.imtheo.lol endpoint family (json, hex.json,
@@ -227,14 +265,14 @@ fn cmd_list() {
     }
 }
 
-fn cmd_peek(args: &[String]) {
+fn cmd_peek(args: &[String], right: Option<u32>) {
     if args.len() != 3 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
     let addr = parse_addr(&args[1]).unwrap_or_else(|e| die(e));
     let t = parse_type(&args[2]).unwrap_or_else(|e| die(e));
-    let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
+    let proc = platform::Process::open_with(pid, right).unwrap_or_else(|e| die(e));
     peek_print(&proc, addr, t, false).unwrap_or_else(|e| die(e));
 }
 
@@ -278,9 +316,11 @@ fn value_hex(t: ValType, bytes: &[u8]) -> Option<String> {
 }
 
 fn cmd_poke(args: &[String]) {
+    let mut args = args.to_vec();
+    let right = take_right(&mut args).unwrap_or_else(|e| die(e));
     let mut fmt: Option<ValueFmt> = None;
     let mut pos: Vec<&str> = Vec::new();
-    for arg in args {
+    for arg in &args {
         let flag = match arg.as_str() {
             "--hex" => Some(ValueFmt::Hex),
             "--dec" => Some(ValueFmt::Dec),
@@ -324,7 +364,7 @@ fn cmd_poke(args: &[String]) {
     let joined = pos[3..].join("");
     let text = strip_quotes(&joined);
     let bytes = fmt.parse_value(t, text).unwrap_or_else(|e| die(e));
-    let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
+    let proc = platform::Process::open_with(pid, right).unwrap_or_else(|e| die(e));
     proc.write(addr, &bytes[..t.size()])
         .unwrap_or_else(|e| die(e));
     println!("wrote {} {} to {addr:#x}", text, t.name());
@@ -400,14 +440,14 @@ fn conv_text(args: &[&str]) -> Result<String, String> {
     ))
 }
 
-fn cmd_regions(args: &[String]) {
+fn cmd_regions(args: &[String], right: Option<u32>) {
     if args.len() != 1 {
         usage();
     }
     let pid: u32 = args[0].parse().unwrap_or_else(|_| usage());
     // Open through the platform so elevation (polkit) kicks in for
     // root-owned targets instead of failing on the maps file.
-    let proc = platform::Process::open(pid).unwrap_or_else(|e| die(e));
+    let proc = platform::Process::open_with(pid, right).unwrap_or_else(|e| die(e));
     let regions = proc.regions().unwrap_or_else(|e| die(e));
     print_regions(&regions);
 }
@@ -445,13 +485,13 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn cmd_table(args: &[String]) {
+fn cmd_table(args: &[String], right: Option<u32>) {
     if args.len() != 4 && args.len() != 5 {
         usage();
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let parsed = parse_table_args(&refs).unwrap_or_else(|e| die(e));
-    let proc = platform::Process::open(parsed.pid).unwrap_or_else(|e| die(e));
+    let proc = platform::Process::open_with(parsed.pid, right).unwrap_or_else(|e| die(e));
     print_table(&proc, &parsed, false).unwrap_or_else(|e| die(e));
 }
 
@@ -544,7 +584,7 @@ fn cmd_cli() {
 /// `ramona launch <exe> [args...]`: starts an executable as a child of
 /// ramona, attaches to it, and drops into the interactive console. Child
 /// processes are ptrace-attachable without elevation.
-fn cmd_launch(args: &[String]) {
+fn cmd_launch(args: &[String], right: Option<u32>) {
     if args.is_empty() {
         usage();
     }
@@ -554,7 +594,7 @@ fn cmd_launch(args: &[String]) {
     };
     let pid = child.id();
     let name = ramona::app::child_name(pid, &args[0]);
-    let proc = platform::Process::open(pid).unwrap_or_else(|e| {
+    let proc = platform::Process::open_with(pid, right).unwrap_or_else(|e| {
         die(format!(
             "launched pid {pid} ({name}) but attach failed: {e}"
         ))
@@ -653,6 +693,23 @@ impl CliState {
                 }
             };
         }
+        let mut parts = parts;
+        let mut right = None;
+        // What follows the program of `launch` is for that program.
+        let opens = match cmd {
+            "attach" | "regions" => true,
+            "launch" => parts.get(1).is_some_and(|a| RIGHT_FLAGS.contains(a)),
+            _ => false,
+        };
+        if opens {
+            match take_right(&mut parts) {
+                Ok(r) => right = r,
+                Err(e) => {
+                    println!("error: {e}");
+                    return true;
+                }
+            }
+        }
         let (args, help_flag, verbose_flag) = split_flags(&parts[1..]);
         let verbose = self.verbose || verbose_flag;
         if cmd == "help" {
@@ -739,7 +796,7 @@ impl CliState {
             },
             "attach" => match args.as_slice() {
                 [pid] => match pid.parse::<u32>() {
-                    Ok(pid) => match platform::Process::open(pid) {
+                    Ok(pid) => match platform::Process::open_with(pid, right) {
                         Ok(p) => {
                             let ro = p.read_only();
                             let name =
@@ -761,7 +818,7 @@ impl CliState {
                     },
                     Err(_) => println!("error: invalid pid: {pid}"),
                 },
-                _ => println!("usage: attach <pid>"),
+                _ => println!("usage: {}", cmd_usage("attach").unwrap_or_default()),
             },
             "detach" => match self.proc.take() {
                 Some(p) => {
@@ -786,7 +843,7 @@ impl CliState {
                                 child: Some(child),
                             });
                             println!("launched {path} as pid {pid} ({name})");
-                            match platform::Process::open(pid) {
+                            match platform::Process::open_with(pid, right) {
                                 Ok(p) => {
                                     let ro = p.read_only();
                                     println!(
@@ -939,8 +996,10 @@ impl CliState {
                         println!("error: not attached (attach first or use: regions <pid>)");
                         return true;
                     }
-                    (Some(pid), Some(p)) if p.pid() == pid => p.regions().map(|r| (r, pid)),
-                    (Some(pid), _) => match platform::Process::open(pid) {
+                    (Some(pid), Some(p)) if p.pid() == pid && right.is_none() => {
+                        p.regions().map(|r| (r, pid))
+                    }
+                    (Some(pid), _) => match platform::Process::open_with(pid, right) {
                         Ok(p) => p.regions().map(|r| (r, pid)),
                         Err(e) => {
                             println!("error: {e}");
@@ -1257,7 +1316,7 @@ word, ctrl+C or esc clears the line, ctrl+D quits."
 fn cmd_usage(cmd: &str) -> Option<&'static str> {
     match cmd {
         "list" => Some("list [-v]"),
-        "attach" => Some("attach <pid> [-v]"),
+        "attach" => Some("attach <pid> [-r <mask>] [-v]"),
         "detach" => Some("detach"),
         "status" => Some("status [-v]"),
         "peek" => Some("peek <addr> <type> [-v]  |  peek <Group::Field> [-v]"),
@@ -1270,9 +1329,9 @@ fn cmd_usage(cmd: &str) -> Option<&'static str> {
         }
         "map" => Some("map <file>  |  map"),
         "offsets" => Some("offsets [filter]"),
-        "regions" => Some("regions [pid]"),
+        "regions" => Some("regions [pid [-r <mask>]]"),
         "watch" => Some("watch <addr> <type> [interval]  |  watch <Group::Field> [interval]"),
-        "launch" => Some("launch <executable> [args...]"),
+        "launch" => Some("launch [-r <mask>] <executable> [args...]"),
         "monitored" => Some("monitored"),
         "kill" => Some("kill <pid>"),
         "terminate" => Some("terminate <pid>"),
@@ -1431,6 +1490,22 @@ mod tests {
         assert!(st.exec("kill abc"));
         assert!(!st.exec("exit"));
         assert!(!st.exec("quit"));
+    }
+
+    #[test]
+    fn right_is_taken_from_the_arguments() {
+        let mut args = vec!["12", "-r", "0x38", "0x10", "u8"];
+        assert_eq!(take_right(&mut args), Ok(Some(0x38)));
+        assert_eq!(args, ["12", "0x10", "u8"]);
+        assert_eq!(take_right(&mut args), Ok(None));
+        assert_eq!(take_right(&mut vec!["--right", "56"]), Ok(Some(56)));
+        assert!(take_right(&mut vec!["1", "-r"]).is_err());
+        assert!(take_right(&mut vec!["-r", "0x100000000"]).is_err());
+        let rest = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(takes_right(&rest(&["peek", "1"])));
+        assert!(takes_right(&rest(&["launch"])));
+        assert!(!takes_right(&rest(&["launch", "game"])));
+        assert!(!takes_right(&[]));
     }
 
     #[test]

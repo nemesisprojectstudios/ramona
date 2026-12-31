@@ -78,6 +78,44 @@ pub fn merge_regions(regions: &[MemRegion]) -> Vec<MemRegion> {
     out
 }
 
+/// The sections of a loaded Windows program or DLL, from the first page of
+/// its image. Empty when that is no valid header.
+#[cfg(any(windows, test))]
+fn image_sections(base: u64, header: &[u8], name: &str) -> Vec<MemRegion> {
+    let u32_at = |at: usize| {
+        let raw = header.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(raw.try_into().ok()?))
+    };
+    let parse = || {
+        let pe = u32_at(0x3c)? as usize;
+        if !header.starts_with(b"MZ") || u32_at(pe)? != 0x4550 {
+            return None;
+        }
+        let count = u32_at(pe + 4)? >> 16;
+        let table = pe + 24 + (u32_at(pe + 20)? & 0xffff) as usize;
+        let section = |i: u32| {
+            let at = table + 40 * i as usize;
+            let (size, start, flags) = (u32_at(at + 8)?, u32_at(at + 12)?, u32_at(at + 36)?);
+            let right = |bit: u32, c: char| if flags & bit != 0 { c } else { '-' };
+            let start = base.checked_add(u64::from(start))?;
+            Some(MemRegion {
+                start,
+                end: start.checked_add(u64::from(size).next_multiple_of(0x1000))?,
+                perms: [
+                    right(1 << 30, 'r'),
+                    right(1 << 31, 'w'),
+                    right(1 << 29, 'x'),
+                ]
+                .iter()
+                .collect(),
+                name: name.to_string(),
+            })
+        };
+        Some((0..count).map_while(section).collect())
+    };
+    parse().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +144,34 @@ mod tests {
         assert_eq!(merged[1].start, 0x2000);
         assert_eq!(merged[1].end, 0x5000);
         assert_eq!(merged[3].name, "[heap]");
+    }
+
+    #[test]
+    fn reads_sections_from_an_image_header() {
+        let mut header = vec![0u8; 0x1000];
+        let mut put = |at: usize, v: u32| header[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 0x5a4d);
+        put(0x3c, 0x80);
+        put(0x80, 0x4550);
+        put(0x84, 2 << 16 | 0x8664);
+        put(0x94, 0xf0);
+        for (at, size, start, flags) in [
+            (0x188, 0x1234, 0x1000, 0x6000_0020),
+            (0x1b0, 0x1000, 0x3000, 0xc000_0040),
+        ] {
+            put(at + 8, size);
+            put(at + 12, start);
+            put(at + 36, flags);
+        }
+        let found = image_sections(0x10000, &header, "a.exe");
+        let rows: Vec<_> = found
+            .iter()
+            .map(|r| (r.start, r.end, r.perms.as_str()))
+            .collect();
+        assert_eq!(rows, [(0x11000, 0x13000, "r-x"), (0x13000, 0x14000, "rw-")]);
+        assert_eq!(image_sections(0x10000, &header[..0x1c0], "").len(), 1);
+        assert!(image_sections(0, &header[1..], "").is_empty());
+        assert!(image_sections(0, b"MZ", "").is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Windows backend: kernel32 via hand-rolled FFI (no windows-sys/winapi dependency).
 
-use super::{MemRegion, ProcessInfo};
+use super::{image_sections, MemRegion, ProcessInfo};
 
 type Handle = isize;
 
@@ -10,6 +10,8 @@ const TH32CS_SNAPPROCESS: u32 = 0x2;
 const TH32CS_SNAPMODULES: u32 = 0x8 | 0x10;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_BAD_LENGTH: i32 = 24;
+const PROCESS_VM_WRITING: u32 = 0x0008 | 0x0020;
+/// What `Process::open` asks for: change, read and write memory, query.
 const PROCESS_ACCESS: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x1000;
 
 #[repr(C)]
@@ -144,11 +146,27 @@ pub fn memory_regions(pid: u32) -> Result<Vec<MemRegion>, String> {
     }
     let regions = regions_from_handle(handle, pid);
     unsafe { CloseHandle(handle) };
-    Ok(regions)
+    regions
 }
 
-/// VirtualQueryEx walk over an already-open process handle.
-fn regions_from_handle(handle: Handle, pid: u32) -> Vec<MemRegion> {
+fn read_handle(handle: Handle, addr: u64, buf: &mut [u8]) -> bool {
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            addr as *const u8,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut got,
+        )
+    };
+    ok != 0 && got == buf.len()
+}
+
+/// VirtualQueryEx walk over an already-open process handle. That needs the
+/// query right (0x0400); without it, the sections that the headers of the
+/// modules list are all there is to tell.
+fn regions_from_handle(handle: Handle, pid: u32) -> Result<Vec<MemRegion>, String> {
     let modules = modules(pid);
     let mut regions = Vec::new();
     let mut address = 0usize;
@@ -190,7 +208,25 @@ fn regions_from_handle(handle: Handle, pid: u32) -> Vec<MemRegion> {
             break;
         }
     }
-    regions
+    if !regions.is_empty() {
+        return Ok(regions);
+    }
+    let refused = std::io::Error::last_os_error();
+    for (start, _, path) in &modules {
+        let mut header = [0; 0x1000];
+        if read_handle(handle, *start, &mut header) {
+            regions.extend(image_sections(*start, &header, path));
+        }
+    }
+    if regions.is_empty() {
+        return Err(format!(
+            "cannot list the memory of process {pid}: {refused}, and none of its {} listed \
+             modules has a readable header",
+            modules.len()
+        ));
+    }
+    regions.sort_by_key(|r| r.start);
+    Ok(regions)
 }
 
 /// PAGE_* protection to rwx-style string.
@@ -230,15 +266,22 @@ fn utf16_to_string(w: &[u16]) -> String {
 pub struct Process {
     pid: u32,
     handle: Handle,
+    right: u32,
 }
 
 impl Process {
     pub fn open(pid: u32) -> Result<Process, String> {
-        let handle = unsafe { OpenProcess(PROCESS_ACCESS, 0, pid) };
+        Process::open_with(pid, None)
+    }
+
+    /// Opens with exactly this access mask instead of the default 0x1438.
+    pub fn open_with(pid: u32, right: Option<u32>) -> Result<Process, String> {
+        let right = right.unwrap_or(PROCESS_ACCESS);
+        let handle = unsafe { OpenProcess(right, 0, pid) };
         if handle == 0 {
             return Err(open_error(pid));
         }
-        Ok(Process { pid, handle })
+        Ok(Process { pid, handle, right })
     }
 
     pub fn pid(&self) -> u32 {
@@ -247,21 +290,12 @@ impl Process {
 
     /// True when the process was opened read-only (writes will fail).
     pub fn read_only(&self) -> bool {
-        false
+        // Generic rights, from 0x02000000 up, do not show what they include.
+        self.right < 0x0200_0000 && self.right & PROCESS_VM_WRITING != PROCESS_VM_WRITING
     }
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
-        let mut got = 0usize;
-        let ok = unsafe {
-            ReadProcessMemory(
-                self.handle,
-                addr as *const u8,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut got,
-            )
-        };
-        if ok == 0 || got != buf.len() {
+        if !read_handle(self.handle, addr, buf) {
             return Err(format!(
                 "read {addr:#x} failed (unreadable region or access denied)"
             ));
@@ -291,7 +325,7 @@ impl Process {
     /// Committed memory ranges of the attached process, via the handle
     /// held at open time.
     pub fn regions(&self) -> Result<Vec<MemRegion>, String> {
-        Ok(regions_from_handle(self.handle, self.pid))
+        regions_from_handle(self.handle, self.pid)
     }
 }
 

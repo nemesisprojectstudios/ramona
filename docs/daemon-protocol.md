@@ -24,6 +24,8 @@ Request/response reference:
 
 {"cmd":"attach","pid":1234}
     -> {"ok":true}
+   Windows only: an optional `right` (number or "0x.." string) is the exact
+   OpenProcess access mask; the default is 0x1438.
 {"cmd":"detach"}
     -> {"ok":true}
 

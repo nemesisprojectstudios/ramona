@@ -4,6 +4,21 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.7-alpha
+
+### Added
+
+- **Windows: choose the access rights**: `-r`/`--right <mask>` behind `peek`,
+  `poke`, `table`, `regions`, `launch` and the interactive `attach` asks
+  OpenProcess for exactly that mask. The daemon's `attach` takes `"right"`, the
+  library has `Process::open_with`. The default stays 0x1438. In front of a
+  command `-r` is still `--show-rootowned`.
+
+### Fixed
+
+- **Windows: `regions` was empty without the query right (0x0400)**: it now
+  lists the sections of the loaded modules, or says why it cannot.
+
 ## v0.4.6-alpha
 
 ### Fixed

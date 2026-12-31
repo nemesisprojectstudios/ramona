@@ -77,6 +77,14 @@ impl Process {
         }
     }
 
+    /// Access masks belong to Windows; here only None works.
+    pub fn open_with(pid: u32, right: Option<u32>) -> Result<Process, String> {
+        if right.is_some() {
+            return Err("an access right can only be chosen on Windows".to_string());
+        }
+        Process::open(pid)
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }

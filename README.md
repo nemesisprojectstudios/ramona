@@ -150,6 +150,13 @@ Launch options combine in any order: `-C` interactive, `-D` daemon,
 `-h` help (long forms: `--safe-mode`, `--show-rootowned`, `--hide-child`;
 the three toggle the same persisted settings as the GUI).
 
+On Windows, `-r <mask>` (`--right`) **behind** `peek`, `poke`, `table`,
+`regions` or `launch` asks `OpenProcess` for exactly these access rights, as
+in `ramona peek <pid> 0x7ffc00 f32 -r 0x10`. The default is `0x1438`. For
+`launch` it goes before the program; in interactive mode `attach`, `regions`
+and `launch` take it. Reading needs `0x10`, writing `0x28`. Without `0x400`
+`regions` can only list the sections of loaded modules, not the heap.
+
 Interactive mode shows an iwctl-style prompt with command history and line
 editing:
 
@@ -253,6 +260,8 @@ one response object per line.
 {"cmd":"ping"}                                   -> {"ok":true,"pong":true}
 {"cmd":"list_processes"}                         -> {"ok":true,"processes":[{"pid":..,"name":".."}]}
 {"cmd":"attach","pid":1234} / detach             -> {"ok":true}
+                             ("right":"0x38" sets the OpenProcess access
+                              rights on Windows; default 0x1438)
 {"cmd":"load_map","content":"...","name":".."}   -> {"ok":true,"name":"..","entries":N}
 {"cmd":"set_base","addr":"0x7ffc00000000"}       -> {"ok":true}
 {"cmd":"list_offsets","filter":"health"}         -> {"ok":true,"offsets":[{"target":"Humanoid::Health",..}]}
