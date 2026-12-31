@@ -4,6 +4,14 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## Unreleased
+
+### Changed
+
+- **License**: an additional permission lets all projects owned or maintained
+  by Nemesis Project Studios include Ramona under any license they choose.
+  Ramona itself stays AGPL-3.0-or-later.
+
 ## v0.4.4-alpha
 
 ### Fixed

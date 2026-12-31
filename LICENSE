@@ -659,3 +659,33 @@ specific requirements.
 if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
+
+===============================================================================
+
+ADDITIONAL PERMISSION FOR RAMONA
+
+This part is not part of the GNU Affero General Public License above. It is an
+additional permission under section 7 of that license.
+
+Copyright (C) 2026 Nemesis Project Studios
+
+1. Permission. You may link or otherwise combine Ramona, modified or not, with
+   any Covered Project, and convey the resulting work under any license terms
+   that the Covered Project uses. The GNU Affero General Public License then
+   does not apply to the parts of the resulting work that are not Ramona.
+
+2. Covered Projects. A "Covered Project" is any project, present or future,
+   that is owned or maintained by Nemesis Project Studios. Its license is the
+   free choice of Nemesis Project Studios and need not be compatible with the
+   GNU Affero General Public License.
+
+3. Recipients. Everyone who receives a Covered Project has this permission too,
+   for that project and for their own modified versions of it.
+
+4. Ramona itself. Ramona's own code, including changes to it, stays under the
+   GNU Affero General Public License, version 3 or later, also inside a
+   resulting work. Its source code must be available as that license requires.
+
+5. Other projects. This permission does not extend to any other project. If you
+   modify Ramona, you may extend this permission to your version, but you do
+   not have to.

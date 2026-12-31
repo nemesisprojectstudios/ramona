@@ -486,4 +486,6 @@ JSON-lines daemon protocol is specified in
 
 ## License
 
-AGPL-3.0-or-later — see [LICENSE](LICENSE).
+AGPL-3.0-or-later, with an additional permission: projects owned or maintained
+by Nemesis Project Studios may include Ramona under any license they choose.
+Ramona's own code stays under the AGPL. See the end of [LICENSE](LICENSE).
