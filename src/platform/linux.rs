@@ -190,8 +190,8 @@ impl Link {
 /// agent can be reaped if it exits; it is never killed.
 static TTY_AGENT: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
-/// Makes sure a polkit agent can answer for this process before pkexec
-/// runs: when stdin is a terminal, registers pkttyagent (once per session
+/// Makes sure a polkit agent can answer for this process when the desktop
+/// has none: when stdin is a terminal, registers pkttyagent (once per session
 /// unless it died, in which case it is respawned) and gives the authority
 /// time to see it. Returns true when a terminal agent is answering.
 fn ensure_tty_agent() -> bool {
@@ -225,26 +225,7 @@ impl RemoteMem {
             "ramona: waiting for polkit authorization for pid {pid} — \
              a dialog or terminal prompt should appear (up to 2 minutes)…"
         );
-        // The terminal agent is registered BEFORE the first pkexec attempt:
-        // pkexec fails outright when no agent is registered at ask time, so
-        // a spawn-after-failure scheme can never authenticate on the first
-        // try. On a desktop the registered pkttyagent coexists with the
-        // session's agent (the desktop agent keeps priority for graphical
-        // sessions); when no desktop agent exists, the terminal prompt is
-        // what makes authentication possible at all.
-        let have_tty_agent = ensure_tty_agent();
-        let (child, link) = pkexec_daemon(&exe).map_err(|e| {
-            if have_tty_agent {
-                e
-            } else {
-                format!(
-                    "{e}. Hint: no polkit agent answered. Install your \
-                     desktop's authentication agent (polkit-gnome, polkit-kde-agent, \
-                     lxpolkit, …) or run ramona from a terminal, where a terminal \
-                     prompt can be used."
-                )
-            }
-        })?;
+        let (child, link) = authorize(&exe)?;
         let remote = RemoteMem {
             child: Some(RefCell::new(child)),
             link: RefCell::new(Some(link)),
@@ -371,6 +352,47 @@ impl Drop for RemoteMem {
     }
 }
 
+/// What pkexec prints when nobody can show a password prompt.
+const NO_AGENT: &str = "No authentication agent found";
+
+/// Graphical agents that ship as user services but are not always enabled.
+/// shortcut: agents without a service are not started, add them when asked.
+const AGENT_SERVICES: [&str; 2] = ["hyprpolkitagent.service", "plasma-polkit-agent.service"];
+
+/// Starts the elevated helper. The running desktop agent is asked first, then
+/// an installed one is started, and only then the terminal is used: a text
+/// prompt behind a window goes unnoticed.
+fn authorize(exe: &Path) -> Result<(Child, Link), String> {
+    let mut result = pkexec_daemon(exe);
+    let no_agent = |r: &Result<_, String>| matches!(r, Err(e) if e.contains(NO_AGENT));
+    if no_agent(&result) && start_desktop_agent() {
+        // The service counts as started before polkit knows the agent.
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(300));
+            result = pkexec_daemon(exe);
+            if !no_agent(&result) {
+                break;
+            }
+        }
+    }
+    if no_agent(&result) && ensure_tty_agent() {
+        result = pkexec_daemon(exe);
+    }
+    result
+}
+
+fn start_desktop_agent() -> bool {
+    AGENT_SERVICES.iter().any(|service| {
+        Command::new("systemctl")
+            .args(["--user", "start", service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// Registers a text-mode polkit agent on this process so pkexec can
 /// prompt on the terminal when no desktop authentication agent is running
 /// (or as a second, terminal-answering agent alongside it). Its stdio
@@ -387,6 +409,8 @@ fn spawn_tty_agent() -> Result<Child, std::io::Error> {
 /// the 2 minute polkit-dialog deadline passes.
 fn pkexec_daemon(exe: &Path) -> Result<(Child, Link), String> {
     let mut child = Command::new("pkexec")
+        // Its own fallback would prompt on the terminal unasked.
+        .arg("--disable-internal-agent")
         .arg(exe)
         .args(["--daemon", "--stdio"])
         .stdin(Stdio::piped())
@@ -419,8 +443,8 @@ fn pkexec_daemon(exe: &Path) -> Result<(Child, Link), String> {
     Err(format!(
         "polkit authorization failed: {e} ({status}) {}. \
          Hint: an authentication agent must be running \
-         (polkit-gnome, polkit-kde-agent, lxpolkit, …); from a \
-         terminal ramona can prompt there instead.",
+         (hyprpolkitagent, polkit-gnome, polkit-kde-agent, lxpolkit, …); \
+         from a terminal ramona can prompt there instead.",
         why.trim()
     ))
 }

@@ -212,10 +212,11 @@ root, so the display/session problems of running GUIs under `sudo`
 disappear. The helper is shut down when you detach or exit.
 
 Elevation prompts never block the interface: the GUI performs the attach
-on a worker thread (the status bar shows the wait), and when ramona runs
-in a terminal it also registers a `pkttyagent` agent **before** the first
-`pkexec` request (once per session), so a prompt appears on the terminal
-when no desktop authentication agent is running (its prompt output stays
+on a worker thread (the status bar shows the wait). When no desktop
+authentication agent is running, ramona starts an installed one
+(`hyprpolkitagent` or `plasma-polkit-agent`, through its systemd user
+service). Failing that, and when ramona runs in a terminal, it registers a
+`pkttyagent` agent and the prompt appears there (its prompt output stays
 attached to the terminal — the `==== AUTHENTICATING ===` banner and
 password prompt must be visible for it to be usable). The wait is
 capped at 2 minutes, and if `pkexec` exits early its own error message

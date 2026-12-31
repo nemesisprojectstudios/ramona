@@ -4,6 +4,17 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.4-alpha
+
+### Fixed
+
+- **No password dialog when started from a terminal**: the `pkttyagent`
+  text prompt was registered first and took the request, so the question
+  sat in the terminal behind the window. The desktop's agent is asked first.
+- **No password dialog on desktops that do not start their agent** (seen
+  with Hyprland): an installed `hyprpolkitagent` or `plasma-polkit-agent`
+  is started through its systemd user service when polkit finds no agent.
+
 ## v0.4.3-alpha
 
 ### Security

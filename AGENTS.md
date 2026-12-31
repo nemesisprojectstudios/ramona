@@ -128,18 +128,15 @@ src/
                       stdin/stdout with the daemon JSON protocol and proxies
                       read/write/regions (raw bytes, 1 MiB per request); Drop
                       closes the pipe, which ends the helper. INVARIANT: the
-                      root helper never listens on a port. pkttyagent is registered BEFORE the
-                      first pkexec attempt (pkexec fails outright when no
-                      agent is registered at ask time — a
-                      register-after-failure scheme can never authenticate
-                      on the first try): once per session via a global
-                      OnceLock<Mutex<Option<Child>>>, only when stdin is a
-                      tty, respawned if it exited, never killed; its stdio
-                      stays attached (nulled stdio hides the
-                      ==== AUTHENTICATING ==== prompt) and it gets ~300 ms
-                      to settle so polkit sees an agent; on desktops it
-                      coexists with the session's graphical agent (which
-                      keeps priority). pkexec stderr is captured and quoted
+                      root helper never listens on a port. Agent order (authorize()):
+                      the running desktop agent; on pkexec's "No
+                      authentication agent found" an installed agent's
+                      systemd user service is started and pkexec retried;
+                      last pkttyagent, only when stdin is a tty (once per
+                      session, respawned if it exited, never killed; its
+                      stdio stays attached, or the prompt is invisible).
+                      Never register pkttyagent first: it displaces the
+                      desktop dialog. pkexec stderr is captured and quoted
                       when it exits early; deadline 2 minutes with an agent
                       hint.
                       kill_process: SIGTERM/SIGKILL via hand-rolled kill(2).
