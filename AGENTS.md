@@ -128,7 +128,11 @@ src/
                       `pkexec <self> --daemon --stdio` (polkit agent dialog;
                       never through a shell), attaches over the child's
                       stdin/stdout with the daemon JSON protocol and proxies
-                      read/write/regions (raw bytes, 1 MiB per request); Drop
+                      read/write/regions (raw bytes, 1 MiB per request).
+                      First it asks the helper to `share` its open mem and
+                      maps files over the socket that is its stdin
+                      (SCM_RIGHTS); then Process is Local and the helper
+                      ends. The proxy is the fallback. Drop
                       closes the pipe, which ends the helper. INVARIANT: the
                       root helper never listens on a port. Agent order (authorize()):
                       the running desktop agent; on pkexec's "No

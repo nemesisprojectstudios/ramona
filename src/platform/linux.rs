@@ -8,10 +8,11 @@
 //! Programs embedding this library must route `--daemon --stdio` to
 //! `daemon::serve_stdio`, because the helper is their own executable.
 
-use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -22,7 +23,12 @@ use super::{MemRegion, ProcessInfo};
 use crate::value;
 
 enum Backend {
-    Local { mem: File },
+    /// `maps` is set when the elevated helper opened the files: this process
+    /// may use them, but not open them itself.
+    Local {
+        mem: File,
+        maps: Option<File>,
+    },
     Remote(RemoteMem),
 }
 
@@ -43,7 +49,7 @@ impl Process {
                 return Ok(Process {
                     pid,
                     read_only: false,
-                    backend: Backend::Local { mem: f },
+                    backend: Backend::Local { mem: f, maps: None },
                 })
             }
             Err(e) => e,
@@ -52,17 +58,17 @@ impl Process {
             Ok(f) => Ok(Process {
                 pid,
                 read_only: true,
-                backend: Backend::Local { mem: f },
+                backend: Backend::Local { mem: f, maps: None },
             }),
             Err(read_err)
                 if read_err.kind() == std::io::ErrorKind::PermissionDenied
                     && local_err.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 match RemoteMem::spawn(pid) {
-                    Ok(remote) => Ok(Process {
+                    Ok(backend) => Ok(Process {
                         pid,
                         read_only: false,
-                        backend: Backend::Remote(remote),
+                        backend,
                     }),
                     Err(elev_err) => Err(format!(
                         "cannot open memory of pid {pid}: {local_err} (ptrace permission denied; \
@@ -96,36 +102,26 @@ impl Process {
 
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         match &self.backend {
-            Backend::Local { mem, .. } => {
-                let mut mem = mem;
-                mem.seek(SeekFrom::Start(addr))
-                    .map_err(|e| format!("seek {addr:#x}: {e}"))?;
-                mem.read_exact(buf).map_err(|e| {
-                    format!(
-                        "read {addr:#x}: {e} (address not mapped in the target? \
-                         list valid ranges with: ramona regions {})",
-                        self.pid
-                    )
-                })
-            }
+            Backend::Local { mem, .. } => mem.read_exact_at(buf, addr).map_err(|e| {
+                format!(
+                    "read {addr:#x}: {e} (address not mapped in the target? \
+                     list valid ranges with: ramona regions {})",
+                    self.pid
+                )
+            }),
             Backend::Remote(remote) => remote.read(addr, buf),
         }
     }
 
     pub fn write(&self, addr: u64, data: &[u8]) -> Result<(), String> {
         match &self.backend {
-            Backend::Local { mem, .. } => {
-                let mut mem = mem;
-                mem.seek(SeekFrom::Start(addr))
-                    .map_err(|e| format!("seek {addr:#x}: {e}"))?;
-                mem.write_all(data).map_err(|e| {
-                    format!(
-                        "write {addr:#x}: {e} (region not writable, opened read-only, \
-                         or not mapped? see: ramona regions {})",
-                        self.pid
-                    )
-                })
-            }
+            Backend::Local { mem, .. } => mem.write_all_at(data, addr).map_err(|e| {
+                format!(
+                    "write {addr:#x}: {e} (region not writable, opened read-only, \
+                     or not mapped? see: ramona regions {})",
+                    self.pid
+                )
+            }),
             Backend::Remote(remote) => remote.write(addr, data),
         }
     }
@@ -136,10 +132,122 @@ impl Process {
     /// another user's maps file even though the helper can.
     pub fn regions(&self) -> Result<Vec<MemRegion>, String> {
         match &self.backend {
-            Backend::Local { .. } => memory_regions(self.pid),
+            Backend::Local { maps: None, .. } => memory_regions(self.pid),
+            Backend::Local {
+                maps: Some(maps), ..
+            } => {
+                let mut maps = maps;
+                let mut text = String::new();
+                maps.seek(SeekFrom::Start(0))
+                    .and_then(|_| maps.read_to_string(&mut text))
+                    .map_err(|e| format!("cannot read the maps of pid {}: {e}", self.pid))?;
+                if text.is_empty() {
+                    return Err(format!("process {} is gone", self.pid));
+                }
+                Ok(parse_maps(&text))
+            }
             Backend::Remote(remote) => remote.regions(),
         }
     }
+
+    /// The helper's side of the handover: sends this process's open memory
+    /// and maps files over `socket`.
+    pub(crate) fn share(&self, socket: RawFd) -> Result<(), String> {
+        let Backend::Local { mem, .. } = &self.backend else {
+            return Err("nothing to share".to_string());
+        };
+        let maps = File::open(format!("/proc/{}/maps", self.pid)).map_err(|e| e.to_string())?;
+        send_files(socket, [mem, &maps]).map_err(|e| format!("cannot pass the files: {e}"))
+    }
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut u8,
+    name_len: u32,
+    iov: *mut IoVec,
+    iov_len: usize,
+    control: *mut Control,
+    control_len: usize,
+    flags: i32,
+}
+
+/// One SCM_RIGHTS control message with two descriptors.
+#[repr(C)]
+struct Control {
+    len: usize,
+    level: i32,
+    kind: i32,
+    fds: [RawFd; 2],
+}
+
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+extern "C" {
+    fn sendmsg(fd: RawFd, message: *const MsgHdr, flags: i32) -> isize;
+    fn recvmsg(fd: RawFd, message: *mut MsgHdr, flags: i32) -> isize;
+}
+
+/// Runs `call` on a message of one byte that carries `control`.
+fn with_message(control: &mut Control, call: impl FnOnce(&mut MsgHdr) -> isize) -> isize {
+    let mut byte = 0u8;
+    let mut iov = IoVec {
+        base: &mut byte,
+        len: 1,
+    };
+    call(&mut MsgHdr {
+        name: std::ptr::null_mut(),
+        name_len: 0,
+        iov: &mut iov,
+        iov_len: 1,
+        control,
+        control_len: std::mem::size_of::<Control>(),
+        flags: 0,
+    })
+}
+
+fn send_files(socket: RawFd, files: [&File; 2]) -> std::io::Result<()> {
+    let mut control = Control {
+        len: std::mem::size_of::<Control>(),
+        level: SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fds: files.map(|f| f.as_raw_fd()),
+    };
+    let sent = with_message(&mut control, |m| unsafe {
+        sendmsg(socket, m, MSG_NOSIGNAL)
+    });
+    if sent == 1 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// None unless exactly two descriptors came.
+fn receive_files(socket: RawFd) -> Option<[File; 2]> {
+    let mut control = Control {
+        len: 0,
+        level: 0,
+        kind: 0,
+        fds: [-1; 2],
+    };
+    let got = with_message(&mut control, |m| unsafe {
+        recvmsg(socket, m, MSG_CMSG_CLOEXEC)
+    });
+    let complete = got == 1
+        && control.len == std::mem::size_of::<Control>()
+        && (control.level, control.kind) == (SOL_SOCKET, SCM_RIGHTS);
+    // The kernel made these for us just now; nobody else owns them.
+    complete.then(|| control.fds.map(|fd| unsafe { File::from_raw_fd(fd) }))
 }
 
 /// Largest transfer per helper request; bigger accesses are split.
@@ -153,10 +261,13 @@ const POLKIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// than a loopback port: any local user could connect to a port and use the
 /// root helper.
 struct RemoteMem {
-    child: Option<RefCell<Child>>,
+    child: Option<Mutex<Child>>,
     /// None once the exchange broke: a late reply must never be taken for
     /// the answer to the next request.
-    link: RefCell<Option<Link>>,
+    link: Mutex<Option<Link>>,
+    /// Where the helper sends its files. The helper ends only when this is
+    /// closed too.
+    socket: Option<UnixStream>,
 }
 
 struct Link {
@@ -227,26 +338,46 @@ fn ensure_tty_agent() -> bool {
 }
 
 impl RemoteMem {
-    fn spawn(pid: u32) -> Result<RemoteMem, String> {
+    /// Asks for authorization, then takes over the files the helper opened.
+    /// Only if that fails does the helper stay, to serve every access.
+    fn spawn(pid: u32) -> Result<Backend, String> {
         let exe = std::env::current_exe().map_err(|e| format!("cannot locate own binary: {e}"))?;
         eprintln!(
             "ramona: waiting for polkit authorization for pid {pid} — \
              a dialog or terminal prompt should appear (up to 2 minutes)…"
         );
-        let (child, link) = authorize(&exe)?;
+        let (child, link, socket) = authorize(&exe)?;
         let remote = RemoteMem {
-            child: Some(RefCell::new(child)),
-            link: RefCell::new(Some(link)),
+            child: Some(Mutex::new(child)),
+            link: Mutex::new(Some(link)),
+            socket: Some(socket),
         };
         remote
             .call(&format!("{{\"cmd\":\"attach\",\"pid\":{pid}}}"))
             .map_err(|e| format!("elevated helper refused pid {pid}: {e}"))?;
-        Ok(remote)
+        Ok(match remote.take_files() {
+            Some([mem, maps]) => Backend::Local {
+                mem,
+                maps: Some(maps),
+            },
+            None => Backend::Remote(remote),
+        })
+    }
+
+    fn take_files(&self) -> Option<[File; 2]> {
+        let socket = self.socket.as_ref()?;
+        self.call("{\"cmd\":\"share\"}").ok()?;
+        socket.set_read_timeout(Some(HELPER_TIMEOUT)).ok()?;
+        let [mem, mut maps] = receive_files(socket.as_raw_fd())?;
+        // A kernel may refuse what another user opened.
+        let mut first = [0; 1];
+        maps.read_exact(&mut first).ok()?;
+        Some([mem, maps])
     }
 
     /// Sends one request line and returns the reply, or the helper's error.
     fn call(&self, req: &str) -> Result<crate::json::Json, String> {
-        let mut link = self.link.borrow_mut();
+        let mut link = self.link.lock().unwrap_or_else(|e| e.into_inner());
         let reply = link
             .as_mut()
             .ok_or("helper connection lost, attach again")?
@@ -353,9 +484,10 @@ fn parse_regions_reply(reply: &crate::json::Json) -> Result<Vec<MemRegion>, Stri
 impl Drop for RemoteMem {
     fn drop(&mut self) {
         // Closing the helper's stdin ends it.
-        self.link.replace(None);
-        if let Some(child) = &self.child {
-            let _ = child.borrow_mut().wait();
+        self.socket = None;
+        *self.link.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(child) = &mut self.child {
+            let _ = child.get_mut().unwrap_or_else(|e| e.into_inner()).wait();
         }
     }
 }
@@ -370,7 +502,7 @@ const AGENT_SERVICES: [&str; 2] = ["hyprpolkitagent.service", "plasma-polkit-age
 /// Starts the elevated helper. The running desktop agent is asked first, then
 /// an installed one is (re)started, and only then the terminal is used: a text
 /// prompt behind a window goes unnoticed.
-fn authorize(exe: &Path) -> Result<(Child, Link), String> {
+fn authorize(exe: &Path) -> Result<(Child, Link, UnixStream), String> {
     let mut result = pkexec_daemon(exe);
     let no_agent = |r: &Result<_, String>| matches!(r, Err(e) if e.contains(NO_AGENT));
     if no_agent(&result) && restart_desktop_agent() {
@@ -417,13 +549,19 @@ fn spawn_tty_agent() -> Result<Child, std::io::Error> {
 /// One pkexec attempt: starts the elevated daemon and returns its child
 /// handle plus the link once it answers. Fails when pkexec exits first or
 /// the 2 minute polkit-dialog deadline passes.
-fn pkexec_daemon(exe: &Path) -> Result<(Child, Link), String> {
+fn pkexec_daemon(exe: &Path) -> Result<(Child, Link, UnixStream), String> {
+    // A socket instead of a pipe: it can carry open files. As private as one.
+    let (requests, stdin) =
+        UnixStream::pair().map_err(|e| format!("cannot create a socket pair: {e}"))?;
+    let socket = requests
+        .try_clone()
+        .map_err(|e| format!("cannot create a socket pair: {e}"))?;
     let mut child = Command::new("pkexec")
         // Its own fallback would prompt on the terminal unasked.
         .arg("--disable-internal-agent")
         .arg(exe)
         .args(["--daemon", "--stdio"])
-        .stdin(Stdio::piped())
+        .stdin(OwnedFd::from(stdin))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -434,12 +572,12 @@ fn pkexec_daemon(exe: &Path) -> Result<(Child, Link), String> {
                  must be running in your desktop session)"
             )
         })?;
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let Some(stdout) = child.stdout.take() else {
         return Err("pkexec started without pipes".to_string());
     };
-    let mut link = Link::new(stdin, stdout);
+    let mut link = Link::new(requests, stdout);
     let Err(e) = link.call("{\"cmd\":\"ping\"}", POLKIT_TIMEOUT) else {
-        return Ok((child, link));
+        return Ok((child, link, socket));
     };
     let _ = child.kill();
     let status = child
@@ -661,12 +799,17 @@ mod tests {
     /// pair, client on the other, accessing this process's own memory.
     #[test]
     fn helper_reads_and_writes_any_length() {
-        let (requests_rx, requests_tx) = std::io::pipe().unwrap();
+        let (requests_tx, requests_rx) = UnixStream::pair().unwrap();
         let (replies_rx, replies_tx) = std::io::pipe().unwrap();
-        let server = std::thread::spawn(move || crate::daemon::serve_pipe(requests_rx, replies_tx));
+        let socket = Some(requests_tx.try_clone().unwrap());
+        let server = std::thread::spawn(move || {
+            let share = requests_rx.try_clone().unwrap();
+            crate::daemon::serve_sharing(requests_rx, replies_tx, share.as_raw_fd());
+        });
         let remote = RemoteMem {
             child: None,
-            link: RefCell::new(Some(Link::new(requests_tx, replies_rx))),
+            link: Mutex::new(Some(Link::new(requests_tx, replies_rx))),
+            socket,
         };
         let attach = format!("{{\"cmd\":\"attach\",\"pid\":{}}}", std::process::id());
         remote.call(&attach).unwrap();
@@ -689,6 +832,41 @@ mod tests {
         assert!(remote.read(8, &mut [0; 4]).is_err());
         remote.read(addr, &mut [0; 4]).unwrap();
 
+        // With the files handed over, the helper is not needed any more.
+        let [mem, maps] = remote.take_files().unwrap();
+        drop(remote);
+        server.join().unwrap();
+        let process = Process {
+            pid: std::process::id(),
+            read_only: false,
+            backend: Backend::Local {
+                mem,
+                maps: Some(maps),
+            },
+        };
+        process.write(addr, &[7, 7]).unwrap();
+        process.read(addr, &mut buf[..3]).unwrap();
+        assert_eq!(buf[..3], [7, 7, target[2]]);
+        // Twice: the file has to start over.
+        for _ in 0..2 {
+            let regions = process.regions().unwrap();
+            assert!(regions.iter().any(|r| (r.start..r.end).contains(&addr)));
+        }
+    }
+
+    #[test]
+    fn only_a_helper_shares_its_files() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (replies_rx, replies_tx) = std::io::pipe().unwrap();
+        let server = std::thread::spawn(move || crate::daemon::serve_pipe(server, replies_tx));
+        let remote = RemoteMem {
+            child: None,
+            link: Mutex::new(Some(Link::new(client.try_clone().unwrap(), replies_rx))),
+            socket: Some(client),
+        };
+        let attach = format!("{{\"cmd\":\"attach\",\"pid\":{}}}", std::process::id());
+        remote.call(&attach).unwrap();
+        assert!(remote.take_files().is_none());
         drop(remote);
         server.join().unwrap();
     }

@@ -4,6 +4,16 @@ All notable changes to ramona. Versioning: `vX.Y.Z-alpha` — patch (Z) bumps
 for fixes and small corrections, minor (Y) bumps for new feature batches.
 The `-alpha` tag stays until the project is release-stable.
 
+## v0.4.8-alpha
+
+### Changed
+
+- **Linux: elevated access is as fast as direct access**: the polkit helper now
+  hands its open memory and maps files over and ends, instead of passing on
+  every read and write as text. If the handover fails it serves as before.
+- **Linux: one system call per read or write** instead of two, and `Process`
+  can be used from several threads at once.
+
 ## v0.4.7-alpha
 
 ### Added

@@ -322,6 +322,11 @@ impl Process {
         Ok(())
     }
 
+    /// Open files are only handed over on Linux.
+    pub(crate) fn share(&self, _socket: i32) -> Result<(), String> {
+        Err("only on Linux".to_string())
+    }
+
     /// Committed memory ranges of the attached process, via the handle
     /// held at open time.
     pub fn regions(&self) -> Result<Vec<MemRegion>, String> {

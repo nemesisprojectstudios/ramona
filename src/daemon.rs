@@ -24,6 +24,9 @@
 //!                                 process; start/end are 0x-hex strings
 //!                                 (JSON numbers cannot hold full 64-bit
 //!                                 addresses exactly)
+//!   share                     -> {"ok":true}; only with --stdio on Linux, when
+//!                                stdin is a socket: sends the open memory and
+//!                                maps files of the attached process over it
 //!
 //! `--daemon --stdio` serves the same protocol on stdin/stdout until stdin
 //! closes; the polkit-elevated helper runs this way, because a root process
@@ -60,6 +63,9 @@ struct DaemonState {
     process: Option<Process>,
     map: Option<OffsetMap>,
     base: u64,
+    /// The socket to the program that started this helper. Only that program
+    /// may be handed open files, never a client on the port.
+    share: Option<i32>,
 }
 
 /// Serves connections sequentially until one sends `shutdown`.
@@ -87,7 +93,16 @@ pub fn serve_pipe(reader: impl Read, writer: impl Write) {
 
 /// `--daemon --stdio`: the elevated helper's mode.
 pub fn serve_stdio() {
-    serve_pipe(std::io::stdin(), std::io::stdout());
+    serve_sharing(std::io::stdin(), std::io::stdout(), 0);
+}
+
+/// Like `serve_pipe`, for a client at the other end of `socket`.
+pub(crate) fn serve_sharing(reader: impl Read, writer: impl Write, socket: i32) {
+    let mut state = DaemonState {
+        share: Some(socket),
+        ..Default::default()
+    };
+    handle_connection(reader, writer, &mut state);
 }
 
 /// Returns false when the connection requested shutdown.
@@ -259,6 +274,14 @@ fn dispatch(req: &str, state: &mut DaemonState) -> (Json, bool) {
                 Err(e) => err(&e),
             },
             None => err("not attached to a process"),
+        },
+        "share" => match (state.process.as_ref(), state.share) {
+            (_, None) => err("share: only for the program that started this helper"),
+            (None, _) => err("not attached to a process"),
+            (Some(process), Some(socket)) => match process.share(socket) {
+                Ok(()) => ok(vec![]),
+                Err(e) => err(&e),
+            },
         },
         _ => err("unknown command"),
     };

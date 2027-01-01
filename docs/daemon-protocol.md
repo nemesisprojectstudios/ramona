@@ -77,7 +77,10 @@ Request/response reference:
 `ramona --daemon --stdio` serves one client with the same protocol on
 stdin/stdout and exits when stdin closes. The polkit-elevated helper runs
 this way: a root process must not accept requests from a loopback port that
-any local user can connect to. Programs that use ramona as a library must
+any local user can connect to. There, and only there, `{"cmd":"share"}` sends
+the attached process's open memory and maps files over stdin, which then has to
+be a socket (SCM_RIGHTS). ramona uses them directly and ends the helper: every
+access is then as fast as without elevation. Programs that use ramona as a library must
 route these two options to `daemon::serve_stdio()`.
 
 State is per-daemon: one attached process, one active map, one base
