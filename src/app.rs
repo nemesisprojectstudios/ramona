@@ -1,81 +1,6 @@
 //! egui front end: tabs for process attach, live memory table, offsetmaps,
 //! and settings.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn proc(pid: u32, name: &str, ppid: u32, privileged: bool) -> ProcessInfo {
-        ProcessInfo {
-            pid,
-            name: name.to_string(),
-            ppid,
-            privileged,
-        }
-    }
-
-    #[test]
-    fn filter_and_exclusions() {
-        let procs = vec![
-            proc(1, "init", 0, true),
-            proc(10, "steam", 1, false),
-            proc(11, "game", 10, false),
-            proc(12, "helper", 11, false),
-            proc(13, "steamwebhelper", 10, false),
-        ];
-        assert_eq!(visible_processes(&procs, "", false, false).len(), 5);
-
-        assert_eq!(
-            visible_processes(&procs, "steam", false, false)
-                .iter()
-                .map(|p| p.pid)
-                .collect::<Vec<_>>(),
-            vec![10, 13]
-        );
-
-        let privs = visible_processes(&procs, "", true, false);
-        assert!(!privs.iter().any(|p| p.pid == 1));
-        assert_eq!(privs.len(), 4);
-
-        let tops = visible_processes(&procs, "", false, true);
-        assert_eq!(tops.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1]);
-
-        let both = visible_processes(&procs, "", true, true).is_empty();
-        assert!(both);
-    }
-
-    #[test]
-    fn columns_grow_with_width() {
-        assert_eq!(column_count(0.0), 1);
-        assert_eq!(column_count(260.0), 1);
-        assert_eq!(column_count(781.0), 3);
-        assert_eq!(column_count(10_000.0), 38);
-    }
-
-    #[test]
-    fn browser_pages() {
-        assert_eq!(max_page(0), 0);
-        assert_eq!(max_page(1), 0);
-        assert_eq!(max_page(BROWSER_ROWS), 0);
-        assert_eq!(max_page(BROWSER_ROWS + 1), 1);
-        assert_eq!(max_page(2 * BROWSER_ROWS), 1);
-    }
-
-    #[test]
-    fn verbs_are_capped() {
-        assert_eq!(verb_cap("kill"), "Kill");
-        assert_eq!(verb_cap("terminate"), "Terminate");
-    }
-
-    #[test]
-    fn human_sizes() {
-        assert_eq!(human_size(512), "512");
-        assert_eq!(human_size(8192), "8.0K");
-        assert_eq!(human_size(536870912), "512.0M");
-        assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0G");
-    }
-}
-
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -1414,5 +1339,80 @@ fn human_size(bytes: u64) -> String {
         format!("{:.1}K", b / (K as f64))
     } else {
         format!("{bytes}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(pid: u32, name: &str, ppid: u32, privileged: bool) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            name: name.to_string(),
+            ppid,
+            privileged,
+        }
+    }
+
+    #[test]
+    fn filter_and_exclusions() {
+        let procs = vec![
+            proc(1, "init", 0, true),
+            proc(10, "steam", 1, false),
+            proc(11, "game", 10, false),
+            proc(12, "helper", 11, false),
+            proc(13, "steamwebhelper", 10, false),
+        ];
+        assert_eq!(visible_processes(&procs, "", false, false).len(), 5);
+
+        assert_eq!(
+            visible_processes(&procs, "steam", false, false)
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>(),
+            vec![10, 13]
+        );
+
+        let privs = visible_processes(&procs, "", true, false);
+        assert!(!privs.iter().any(|p| p.pid == 1));
+        assert_eq!(privs.len(), 4);
+
+        let tops = visible_processes(&procs, "", false, true);
+        assert_eq!(tops.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1]);
+
+        let both = visible_processes(&procs, "", true, true).is_empty();
+        assert!(both);
+    }
+
+    #[test]
+    fn columns_grow_with_width() {
+        assert_eq!(column_count(0.0), 1);
+        assert_eq!(column_count(260.0), 1);
+        assert_eq!(column_count(781.0), 3);
+        assert_eq!(column_count(10_000.0), 38);
+    }
+
+    #[test]
+    fn browser_pages() {
+        assert_eq!(max_page(0), 0);
+        assert_eq!(max_page(1), 0);
+        assert_eq!(max_page(BROWSER_ROWS), 0);
+        assert_eq!(max_page(BROWSER_ROWS + 1), 1);
+        assert_eq!(max_page(2 * BROWSER_ROWS), 1);
+    }
+
+    #[test]
+    fn verbs_are_capped() {
+        assert_eq!(verb_cap("kill"), "Kill");
+        assert_eq!(verb_cap("terminate"), "Terminate");
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(512), "512");
+        assert_eq!(human_size(8192), "8.0K");
+        assert_eq!(human_size(536870912), "512.0M");
+        assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0G");
     }
 }
